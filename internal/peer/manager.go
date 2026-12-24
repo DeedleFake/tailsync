@@ -61,8 +61,9 @@ type Config struct {
 	HeartbeatInterval    time.Duration
 	HeartbeatTimeout     time.Duration
 
-	// Candidates returns dial targets (status Online, pins). Required for discovery.
-	Candidates func(ctx context.Context) []Candidate
+	// Candidates returns host:port dial targets (status Online, pins).
+	// Required for discovery.
+	Candidates func(ctx context.Context) []string
 }
 
 func positive[T int | time.Duration](v, def T) T {
@@ -203,11 +204,11 @@ func (m *Manager) peerUp(sess *Session, dir string) {
 	}
 }
 
-func (m *Manager) dialAndInstall(ctx context.Context, c Candidate) error {
-	if m.roster.HasAddr(c.Addr) {
+func (m *Manager) dialAndInstall(ctx context.Context, target string) error {
+	if m.roster.HasAddr(target) {
 		return nil
 	}
-	qconn, err := m.dialQUIC(ctx, c.Addr)
+	qconn, err := m.dialQUIC(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -222,7 +223,7 @@ func (m *Manager) dialAndInstall(ctx context.Context, c Candidate) error {
 	remoteID, remotePort, err := outboundHandshake(ctx, qconn, m.cfg.NodeID, m.cfg.Port, m.cfg.HandshakeTimeout)
 	if err != nil {
 		if errors.Is(err, errAlreadyConnected) {
-			m.log.Debug("peer already connected", "addr", c.Addr, "remote_node", remoteID)
+			m.log.Debug("peer already connected", "addr", target, "remote_node", remoteID)
 		}
 		return err
 	}
@@ -230,9 +231,9 @@ func (m *Manager) dialAndInstall(ctx context.Context, c Candidate) error {
 		return fmt.Errorf("outbound identity: %w", err)
 	}
 
-	addr := c.Addr
+	addr := target
 	if remotePort > 0 {
-		if host, _, err := net.SplitHostPort(c.Addr); err == nil {
+		if host, _, err := net.SplitHostPort(target); err == nil {
 			addr = net.JoinHostPort(host, strconv.Itoa(remotePort))
 		}
 	}
@@ -241,7 +242,7 @@ func (m *Manager) dialAndInstall(ctx context.Context, c Candidate) error {
 	if err := m.installAndActivate(ctx, sess); err != nil {
 		return err
 	}
-	m.disc.clearBackoff(c.Addr)
+	m.disc.clearBackoff(target)
 	m.peerUp(sess, "outbound")
 	return nil
 }

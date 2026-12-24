@@ -31,8 +31,7 @@ func (s signal) request() {
 //   - FS watch (debounced) and ScanInterval both request reconcile
 //   - successful reconcile with peer-visible changes fans out best-effort
 //     notifies on persistent peer sessions (fire-and-forget)
-//   - SyncInterval and inbound notifies schedule pull on a single-flight
-//     background worker so long pull batches do not delay reconcile→notify
+//   - SyncInterval and inbound notifies wake one background pull worker so long pull batches do not delay reconcile→notify
 //   - peer discovery and session accept run in the peer manager
 func (d *Daemon) Run(ctx context.Context) error {
 	if err := os.MkdirAll(d.cfg.StateDir, 0o755); err != nil {
@@ -92,7 +91,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}()
 
 	needReconcile := newSignal()
-	// needPull is allocated in New and never niled (avoids races with onNotify).
 
 	// FS watch goroutine: must stop before root closes. stop waits for the
 	// watcher to exit and Close itself (no use-after-close).
@@ -120,25 +118,22 @@ func (d *Daemon) Run(ctx context.Context) error {
 	syncTick := time.NewTicker(d.cfg.SyncInterval)
 	defer syncTick.Stop()
 
-	// schedulePull runs pullPeers on a background single-flight worker so the
-	// main loop can keep reconcile→notify responsive during long dial batches.
-	schedulePull := func() {
-		if !d.pullFlight.tryStart() {
-			return
-		}
-		d.pullWG.Go(func() {
-			for {
-				d.pullPeers(ctx)
-				if d.cfg.AfterSyncPeers != nil {
-					d.cfg.AfterSyncPeers()
-				}
-				if !d.pullFlight.finish() {
-					return
-				}
-				// Follow-up batch for work coalesced while we were pulling.
+	// One background pull worker keeps reconcile→notify responsive during long
+	// pull batches. needPull holds one slot, so requests made during a batch
+	// coalesce into a single follow-up batch.
+	d.pullWG.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-d.needPull:
 			}
-		})
-	}
+			d.pullPeers(ctx)
+			if d.cfg.AfterSyncPeers != nil {
+				d.cfg.AfterSyncPeers()
+			}
+		}
+	})
 
 	// Notify for initial local changes (if any), then bootstrap pull.
 	// Non-blocking discovery kick (coalesced; discovery.Run also ticks immediately).
@@ -150,7 +145,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.cfg.AfterNotify()
 		}
 	}
-	schedulePull()
+	d.requestPull()
 
 	doReconcile := func() {
 		changed, hints, err := d.reconcile(ctx)
@@ -186,12 +181,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 			// Debounced FS events.
 			doReconcile()
 		case <-syncTick.C:
-			// Backup/catch-up peer pull (background single-flight).
-			// Discovery interval runs on its own; no Kick needed each sync tick.
-			schedulePull()
-		case <-d.needPull:
-			// Pull scheduled by inbound notify (and coalesced follow-ups).
-			schedulePull()
+			// Backup/catch-up peer pull; discovery runs on its own interval.
+			d.requestPull()
 		}
 	}
 }

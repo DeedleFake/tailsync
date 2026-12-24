@@ -34,8 +34,8 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 		DialTimeout:       2 * time.Second,
 		HandshakeTimeout:  2 * time.Second,
 		HeartbeatInterval: time.Hour, // disable for test noise
-		Candidates: func(ctx context.Context) []Candidate {
-			return []Candidate{{Addr: addrB}}
+		Candidates: func(ctx context.Context) []string {
+			return []string{addrB}
 		},
 	})
 	if err != nil {
@@ -58,8 +58,8 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 		DialTimeout:       2 * time.Second,
 		HandshakeTimeout:  2 * time.Second,
 		HeartbeatInterval: time.Hour,
-		Candidates: func(ctx context.Context) []Candidate {
-			return []Candidate{{Addr: addrA}}
+		Candidates: func(ctx context.Context) []string {
+			return []string{addrA}
 		},
 	})
 	if err != nil {

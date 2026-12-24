@@ -8,14 +8,14 @@ import (
 	"time"
 )
 
-func testDiscovery(roster *Roster, concurrency int, cands []Candidate, dial func(ctx context.Context, c Candidate) error) *Discovery {
+func testDiscovery(roster *Roster, concurrency int, cands []string, dial func(ctx context.Context, addr string) error) *Discovery {
 	return newDiscovery(roster, Config{
 		Logger:               slog.Default(),
 		DiscoveryConcurrency: concurrency,
 		DiscoveryInterval:    time.Hour,
 		DialTimeout:          time.Second,
 		HandshakeTimeout:     time.Second,
-		Candidates:           func(ctx context.Context) []Candidate { return cands },
+		Candidates:           func(ctx context.Context) []string { return cands },
 	}, dial)
 }
 
@@ -48,9 +48,9 @@ func TestDiscoverySemaphoreReleasedBeforeBackoff(t *testing.T) {
 	block := make(chan struct{})
 	firstStarted := make(chan struct{})
 
-	d := testDiscovery(NewRoster(), 1, []Candidate{{Addr: "a:1"}, {Addr: "b:2"}}, func(ctx context.Context, c Candidate) error {
+	d := testDiscovery(NewRoster(), 1, []string{"a:1", "b:2"}, func(ctx context.Context, addr string) error {
 		dials.Add(1)
-		if c.Addr == "a:1" {
+		if addr == "a:1" {
 			close(firstStarted)
 			<-block
 		}
@@ -91,7 +91,7 @@ func TestDiscoverySkipsConnected(t *testing.T) {
 	roster.Install(s)
 
 	var dials atomic.Int32
-	d := testDiscovery(roster, 4, []Candidate{{Addr: "127.0.0.1:9"}, {Addr: "127.0.0.1:10"}}, func(ctx context.Context, c Candidate) error {
+	d := testDiscovery(roster, 4, []string{"127.0.0.1:9", "127.0.0.1:10"}, func(ctx context.Context, addr string) error {
 		dials.Add(1)
 		return nil
 	})

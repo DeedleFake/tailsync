@@ -18,12 +18,6 @@ const (
 	discoveryBackoffParkAfter = 5
 )
 
-// Candidate is a dial target from status, pins, or config.
-type Candidate struct {
-	// Addr is host:port.
-	Addr string
-}
-
 // Discovery continuously dials candidates that are not yet connected.
 // The in-flight semaphore is released before backoff accounting so other
 // peers can dial while a failed address waits. Kick is non-blocking.
@@ -32,8 +26,8 @@ type Discovery struct {
 	log        *slog.Logger
 	interval   time.Duration
 	timeout    time.Duration // dial + handshake
-	candidates func(ctx context.Context) []Candidate
-	dialPeer   func(ctx context.Context, c Candidate) error
+	candidates func(ctx context.Context) []string
+	dialPeer   func(ctx context.Context, addr string) error
 
 	// sem is a lifetime in-flight dial semaphore (not recreated per tick).
 	sem  chan struct{}
@@ -50,7 +44,7 @@ type addrBackoff struct {
 }
 
 // newDiscovery expects cfg to already hold defaults (see NewManager).
-func newDiscovery(roster *Roster, cfg Config, dialPeer func(ctx context.Context, c Candidate) error) *Discovery {
+func newDiscovery(roster *Roster, cfg Config, dialPeer func(ctx context.Context, addr string) error) *Discovery {
 	return &Discovery{
 		roster:     roster,
 		log:        cfg.Logger,
@@ -98,27 +92,27 @@ func (d *Discovery) tick(ctx context.Context) {
 		return
 	}
 	var wg sync.WaitGroup
-	for _, c := range d.candidates(ctx) {
-		if c.Addr == "" || d.roster.HasAddr(c.Addr) || !d.tryBeginDial(c.Addr) {
+	for _, addr := range d.candidates(ctx) {
+		if addr == "" || d.roster.HasAddr(addr) || !d.tryBeginDial(addr) {
 			continue
 		}
 		wg.Go(func() {
-			defer d.endDial(c.Addr)
+			defer d.endDial(addr)
 			select {
 			case d.sem <- struct{}{}:
 			case <-ctx.Done():
 				return
 			}
 			dctx, cancel := context.WithTimeout(ctx, d.timeout)
-			err := d.dialPeer(dctx, c)
+			err := d.dialPeer(dctx, addr)
 			cancel()
 			<-d.sem
 			if err != nil {
-				d.log.Debug("discovery dial", "addr", c.Addr, "err", err)
-				d.softFail(c.Addr)
+				d.log.Debug("discovery dial", "addr", addr, "err", err)
+				d.softFail(addr)
 				return
 			}
-			d.clearBackoff(c.Addr)
+			d.clearBackoff(addr)
 		})
 	}
 	wg.Wait()

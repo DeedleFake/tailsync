@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,25 +67,10 @@ func (t *notifyTracker) gcLocked(now time.Time) {
 	}
 }
 
-// freeLocked reports whether k is neither successfully seen nor in-flight.
-// Caller must hold t.mu (and should have gc'd with now).
-func (t *notifyTracker) freeLocked(k contentKey, now time.Time) bool {
-	if at, ok := t.seen[k]; ok && now.Sub(at) <= notifySeenTTL {
-		return false
-	}
-	if _, ok := t.inflight[k]; ok {
-		return false
-	}
-	return true
-}
-
 // claim returns hints that are neither seen nor already in-flight, and marks
 // them in-flight so a concurrent scheduleNotify cannot double-fan-out the same
 // keys. Caller must confirm (mark) or release after the batch finishes.
 func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
-	if t == nil {
-		return hints
-	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
@@ -94,7 +78,9 @@ func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
 	var out []index.Entry
 	for _, h := range hints {
 		k := contentKeyFrom(h)
-		if !t.freeLocked(k, now) {
+		_, seen := t.seen[k]
+		_, inflight := t.inflight[k]
+		if seen || inflight {
 			continue
 		}
 		t.inflight[k] = struct{}{}
@@ -109,7 +95,7 @@ func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
 // claim set (not per-peer). Remaining candidates may miss this advertisement;
 // SyncInterval pull is the correctness backstop.
 func (t *notifyTracker) mark(hints []index.Entry) {
-	if t == nil || len(hints) == 0 {
+	if len(hints) == 0 {
 		return
 	}
 	t.mu.Lock()
@@ -125,7 +111,7 @@ func (t *notifyTracker) mark(hints []index.Entry) {
 
 // release drops in-flight claims without marking seen (batch had no success).
 func (t *notifyTracker) release(hints []index.Entry) {
-	if t == nil || len(hints) == 0 {
+	if len(hints) == 0 {
 		return
 	}
 	t.mu.Lock()
@@ -209,9 +195,6 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 // failures Invalidate here so a half-dead session is not left until heartbeat.
 // Soft open/timeout (15s) remains non-fatal for the session.
 func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []index.Entry) error {
-	if sess == nil || sess.Closed() {
-		return net.ErrClosed
-	}
 	nctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	conn, err := sess.OpenStream(nctx)
