@@ -1,12 +1,6 @@
 // Package daemon is the public library API for running the tailsync
 // synchronization service. Embedders (CLI, Android app wrappers, other hosts)
 // construct a [Daemon] with [New] and call [Daemon.Run].
-//
-// # Unstable hooks
-//
-// [Config.AfterReconcile], [Config.AfterSyncPeers], and [Config.AfterNotify]
-// exist for in-module tests. They are not a supported production embedder API
-// and may change or be removed without notice.
 package daemon
 
 import (
@@ -125,28 +119,14 @@ type Config struct {
 	// most once per distinct URL per listen attempt. Must return quickly.
 	// Not used for host or plain modes. Never receives AuthKey material.
 	OnAuthURL func(url string)
-	// AfterReconcile, if non-nil, is called after each successful reconcile with
-	// whether peer-visible local index content changed.
-	//
-	// Unstable / test-only: not a supported production API; may change or be
-	// removed without notice. Must return quickly and must not call back into
-	// the daemon.
+
+	hooks testHooks
+}
+
+type testHooks struct {
 	AfterReconcile func(changed bool)
-	// AfterSyncPeers, if non-nil, is called after each pullPeers batch completes
-	// (including empty peer lists).
-	//
-	// Unstable / test-only: not a supported production API; may change or be
-	// removed without notice. Must return quickly and must not call back into
-	// the daemon.
 	AfterSyncPeers func()
-	// AfterNotify, if non-nil, is called when scheduleNotify actually schedules
-	// at least one notify goroutine (not when deduped or no candidates; not
-	// after each peer dial finishes).
-	//
-	// Unstable / test-only: not a supported production API; may change or be
-	// removed without notice. Must return quickly and must not call back into
-	// the daemon.
-	AfterNotify func()
+	AfterNotify    func()
 }
 
 type Daemon struct {
@@ -159,7 +139,7 @@ type Daemon struct {
 	quicTLS *tls.Config
 	root    *os.Root
 
-	syncMu sync.Mutex
+	sync syncState
 
 	injectNetChange atomic.Pointer[func()]
 
@@ -170,8 +150,6 @@ type Daemon struct {
 	pullWG   sync.WaitGroup
 
 	nodeID string
-
-	appliesSinceSave int
 
 	pullSem  semaphore
 	serveSem semaphore

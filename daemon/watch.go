@@ -91,7 +91,6 @@ func (d *Daemon) startFSWatch(ctx context.Context, requestReconcile func()) (sto
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer func() { _ = w.Close() }()
 		d.watchLoop(watchCtx, w, requestReconcile)
 	}()
 
@@ -103,6 +102,8 @@ func (d *Daemon) startFSWatch(ctx context.Context, requestReconcile func()) (sto
 }
 
 func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher, requestReconcile func()) {
+	defer func() { _ = w.Close() }()
+
 	// Timers since Go 1.23 never deliver a stale value after Stop or Reset.
 	debounce := time.NewTimer(time.Hour)
 	debounce.Stop()

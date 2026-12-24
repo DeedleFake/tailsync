@@ -168,7 +168,7 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 	var readyOnce sync.Once
 	reconciled := make(chan struct{}, 8)
 
-	d, err := daemon.New(daemon.Config{
+	cfg := daemon.Config{
 		Dir:           dir,
 		StateDir:      state,
 		Hostname:      "writer",
@@ -183,6 +183,8 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
+	}
+	cfg.SetTestHooks(daemon.TestHooks{
 		AfterReconcile: func(changed bool) {
 			if changed {
 				select {
@@ -192,6 +194,7 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 			}
 		},
 	})
+	d, err := daemon.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +451,7 @@ func TestNotifyDuringSlowPull(t *testing.T) {
 	var readyOnce sync.Once
 	reconciled := make(chan struct{}, 4)
 
-	d, err := daemon.New(daemon.Config{
+	cfg := daemon.Config{
 		Dir:           dir,
 		StateDir:      state,
 		Hostname:      "slow-pull",
@@ -463,6 +466,8 @@ func TestNotifyDuringSlowPull(t *testing.T) {
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
+	}
+	cfg.SetTestHooks(daemon.TestHooks{
 		AfterReconcile: func(changed bool) {
 			if changed {
 				select {
@@ -472,6 +477,7 @@ func TestNotifyDuringSlowPull(t *testing.T) {
 			}
 		},
 	})
+	d, err := daemon.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -44,20 +44,34 @@ const (
 	applyContent
 )
 
+type remoteEntry struct{ index.Entry }
+
+func parseRemote(e index.Entry) (remoteEntry, error) {
+	rel, err := index.CleanRel(e.Path)
+	if err != nil {
+		return remoteEntry{}, fmt.Errorf("reject path: %w", err)
+	}
+	e.Path = rel
+	if !e.Deleted && e.Hash == "" {
+		return remoteEntry{}, peerLogical(fmt.Sprintf("live entry %q missing content hash", e.Path))
+	}
+	return remoteEntry{e}, nil
+}
+
 type applyDecision struct {
 	kind     applyKind
-	remote   index.Entry
+	remote   remoteEntry
 	local    index.Entry
 	hasLocal bool
 	useDelta bool
 }
 
-func decideApply(local index.Entry, hasLocal bool, remote index.Entry, diskPresent bool) applyDecision {
+func decideApply(local index.Entry, hasLocal bool, remote remoteEntry, diskPresent bool) applyDecision {
 	if remote.Deleted {
 		if !hasLocal || local.Deleted {
 			return applyDecision{kind: applyTombstone, remote: remote, local: local, hasLocal: hasLocal}
 		}
-		if !index.Wins(local, remote) {
+		if !index.Wins(local, remote.Entry) {
 			return applyDecision{kind: applyNoop}
 		}
 		return applyDecision{kind: applyDeleteLive, remote: remote, local: local, hasLocal: hasLocal}
@@ -67,7 +81,7 @@ func decideApply(local index.Entry, hasLocal bool, remote index.Entry, diskPrese
 		mtimeDiffers := !remote.ModTime.IsZero() && mtimesDiffer(remote.ModTime, local.ModTime)
 		metaDiffers := remote.Mode != local.Mode || mtimeDiffers ||
 			remote.UpdatedAt.After(local.UpdatedAt)
-		needMeta := metaDiffers && index.Wins(local, remote)
+		needMeta := metaDiffers && index.Wins(local, remote.Entry)
 		if !needMeta {
 			return applyDecision{kind: applyNoop}
 		}
@@ -77,7 +91,7 @@ func decideApply(local index.Entry, hasLocal bool, remote index.Entry, diskPrese
 		return applyDecision{kind: applyMetaOnly, remote: remote, local: local, hasLocal: hasLocal}
 	}
 
-	if hasLocal && !index.Wins(local, remote) {
+	if hasLocal && !index.Wins(local, remote.Entry) {
 		return applyDecision{kind: applyNoop}
 	}
 
@@ -144,13 +158,12 @@ func (d *Daemon) pullFromSession(ctx context.Context, sess *peer.Session) error 
 		}
 	}
 	if changed {
-		d.syncMu.Lock()
-		if err := d.idx.Save(); err != nil {
-			d.syncMu.Unlock()
+		tx := d.lockSync()
+		err := tx.save()
+		tx.unlock()
+		if err != nil {
 			return fmt.Errorf("save index: %w", err)
 		}
-		d.appliesSinceSave = 0
-		d.syncMu.Unlock()
 		if len(acquired) > 0 {
 			d.scheduleNotify(ctx, acquired)
 		}
@@ -205,19 +218,15 @@ func (d *Daemon) request(ctx context.Context, sess *peer.Session, name string, r
 	return proto.Message{}, fmt.Errorf("%w: expected %s, got %q", errTransport, want, msg.Header.Type)
 }
 
-func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote index.Entry) (bool, error) {
-	rel, err := index.CleanRel(remote.Path)
+func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, e index.Entry) (bool, error) {
+	remote, err := parseRemote(e)
 	if err != nil {
-		return false, fmt.Errorf("reject path: %w", err)
-	}
-	remote.Path = rel
-	if !remote.Deleted && remote.Hash == "" {
-		return false, peerLogical(fmt.Sprintf("live entry %q missing content hash", remote.Path))
+		return false, err
 	}
 
-	d.syncMu.Lock()
+	tx := d.lockSync()
 	if err := ctx.Err(); err != nil {
-		d.syncMu.Unlock()
+		tx.unlock()
 		return false, err
 	}
 	local, hasLocal := d.idx.Get(remote.Path)
@@ -226,41 +235,41 @@ func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote ind
 		if _, err := d.root.Stat(remote.Path); err == nil {
 			diskPresent = true
 		} else if !os.IsNotExist(err) {
-			d.syncMu.Unlock()
+			tx.unlock()
 			return false, fmt.Errorf("stat %s: %w", remote.Path, err)
 		}
 	}
 
 	dec := decideApply(local, hasLocal, remote, diskPresent)
 	if dec.kind != applyContent {
-		defer d.syncMu.Unlock()
+		defer tx.unlock()
 	}
 	switch dec.kind {
 	case applyTombstone:
-		ok := d.idx.SetIfWins(remote)
+		ok := d.idx.SetIfWins(remote.Entry)
 		if ok {
-			d.appliesSinceSave++
+			tx.recordApply()
 		}
 		return ok, nil
 	case applyDeleteLive:
-		return d.execDeleteLive(remote)
+		return tx.deleteLive(remote.Entry)
 	case applyMetaOnly:
-		return d.execMetaOnly(local, remote)
+		return tx.adoptMeta(local, remote.Entry)
 	case applyContent:
-		d.syncMu.Unlock()
-		data, got, err := d.pullAndVerify(ctx, sess, remote, dec.useDelta)
+		tx.unlock()
+		data, got, err := d.pullAndVerify(ctx, sess, remote.Entry, dec.useDelta)
 		if err != nil {
 			return false, err
 		}
 		if err := d.checkFileSize(remote.Path, int64(len(data))); err != nil {
 			return false, err
 		}
-		d.syncMu.Lock()
-		defer d.syncMu.Unlock()
+		tx = d.lockSync()
+		defer tx.unlock()
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		return d.commitContent(remote, data, got)
+		return tx.commitContent(remote.Entry, data, got)
 	}
 	return false, nil
 }
@@ -285,7 +294,8 @@ func (d *Daemon) pullAndVerify(ctx context.Context, sess *peer.Session, remote i
 	}
 }
 
-func (d *Daemon) execDeleteLive(re index.Entry) (bool, error) {
+func (tx syncTxn) deleteLive(re index.Entry) (bool, error) {
+	d := tx.d
 	cur, ok := d.idx.Get(re.Path)
 	if ok && !index.Wins(cur, re) {
 		return false, nil
@@ -305,13 +315,14 @@ func (d *Daemon) execDeleteLive(re index.Entry) (bool, error) {
 	if !d.idx.SetIfWins(re) {
 		return false, nil
 	}
-	d.appliesSinceSave++
+	tx.recordApply()
 	d.log.Info("deleted from peer", "path", re.Path)
-	d.maybeSaveLocked()
+	tx.maybeSave()
 	return true, nil
 }
 
-func (d *Daemon) execMetaOnly(local, re index.Entry) (bool, error) {
+func (tx syncTxn) adoptMeta(local, re index.Entry) (bool, error) {
+	d := tx.d
 	unsynced, err := d.diskUnsynced(re.Path, local, true)
 	if err != nil {
 		return false, fmt.Errorf("stat %s: %w", re.Path, err)
@@ -351,11 +362,12 @@ func (d *Daemon) execMetaOnly(local, re index.Entry) (bool, error) {
 	local.ModTime = actualMT
 	local.Mode = actualMode
 	d.idx.Set(local)
-	d.appliesSinceSave++
+	tx.recordApply()
 	return true, nil
 }
 
-func (d *Daemon) commitContent(re index.Entry, data []byte, got string) (bool, error) {
+func (tx syncTxn) commitContent(re index.Entry, data []byte, got string) (bool, error) {
+	d := tx.d
 	cur, ok := d.idx.Get(re.Path)
 	if ok && !index.Wins(cur, re) {
 		return false, nil
@@ -399,8 +411,8 @@ func (d *Daemon) commitContent(re index.Entry, data []byte, got string) (bool, e
 		entry.UpdatedAt = time.Now()
 	}
 	d.idx.Set(entry)
-	d.appliesSinceSave++
-	d.maybeSaveLocked()
+	tx.recordApply()
+	tx.maybeSave()
 	d.log.Info("pulled file", "path", re.Path, "size", len(data), "hash", got[:min(12, len(got))])
 	return true, nil
 }
@@ -477,14 +489,45 @@ func mtimesDiffer(a, b time.Time) bool {
 	return true
 }
 
-func (d *Daemon) maybeSaveLocked() {
+type syncState struct {
+	mu               sync.Mutex
+	appliesSinceSave int
+}
+
+type syncTxn struct{ d *Daemon }
+
+func (d *Daemon) lockSync() syncTxn {
+	d.sync.mu.Lock()
+	return syncTxn{d}
+}
+
+func (tx syncTxn) unlock() {
+	tx.d.sync.mu.Unlock()
+}
+
+func (tx syncTxn) recordApply() {
+	tx.d.sync.appliesSinceSave++
+}
+
+func (tx syncTxn) hasUnsavedApplies() bool {
+	return tx.d.sync.appliesSinceSave > 0
+}
+
+func (tx syncTxn) save() error {
+	if err := tx.d.idx.Save(); err != nil {
+		return err
+	}
+	tx.d.sync.appliesSinceSave = 0
+	return nil
+}
+
+func (tx syncTxn) maybeSave() {
 	const every = 8
-	if d.appliesSinceSave >= every {
-		if err := d.idx.Save(); err != nil {
-			d.log.Error("mid-sync index save", "err", err)
-			return
-		}
-		d.appliesSinceSave = 0
+	if tx.d.sync.appliesSinceSave < every {
+		return
+	}
+	if err := tx.save(); err != nil {
+		tx.d.log.Error("mid-sync index save", "err", err)
 	}
 }
 

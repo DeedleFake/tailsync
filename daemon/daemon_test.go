@@ -452,10 +452,12 @@ func TestSyncOnChangeDeliversToPeer(t *testing.T) {
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
+	}
+	cfgA.SetTestHooks(daemon.TestHooks{
 		AfterSyncPeers: func() {
 			initialOnce.Do(func() { close(initialSyncDone) })
 		},
-	}
+	})
 	cfgB := daemon.Config{
 		Dir:           dirB,
 		StateDir:      stateB,
@@ -525,7 +527,7 @@ func TestWatchDebounceCoalesces(t *testing.T) {
 	ready := make(chan struct{})
 	var readyOnce sync.Once
 
-	d, err := daemon.New(daemon.Config{
+	cfg := daemon.Config{
 		Dir:           dir,
 		StateDir:      state,
 		Hostname:      "debounce",
@@ -538,6 +540,8 @@ func TestWatchDebounceCoalesces(t *testing.T) {
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
+	}
+	cfg.SetTestHooks(daemon.TestHooks{
 		AfterReconcile: func(changed bool) {
 			mu.Lock()
 			reconciles++
@@ -547,6 +551,7 @@ func TestWatchDebounceCoalesces(t *testing.T) {
 			mu.Unlock()
 		},
 	})
+	d, err := daemon.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +698,7 @@ func TestReconcileIdleNoChanged(t *testing.T) {
 	ready := make(chan struct{})
 	var readyOnce sync.Once
 
-	d, err := daemon.New(daemon.Config{
+	cfg := daemon.Config{
 		Dir:           dir,
 		StateDir:      state,
 		Hostname:      "idle",
@@ -707,6 +712,8 @@ func TestReconcileIdleNoChanged(t *testing.T) {
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
+	}
+	cfg.SetTestHooks(daemon.TestHooks{
 		AfterReconcile: func(changed bool) {
 			if !changed {
 				return
@@ -716,6 +723,7 @@ func TestReconcileIdleNoChanged(t *testing.T) {
 			mu.Unlock()
 		},
 	})
+	d, err := daemon.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

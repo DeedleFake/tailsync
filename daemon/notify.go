@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,8 @@ type contentKey struct {
 	path      string
 	hash      string
 	deleted   bool
+	mode      os.FileMode
+	modTime   int64
 	updatedAt int64
 }
 
@@ -23,6 +26,8 @@ func contentKeyFrom(e index.Entry) contentKey {
 		path:      e.Path,
 		hash:      e.Hash,
 		deleted:   e.Deleted,
+		mode:      e.Mode,
+		modTime:   e.ModTime.UnixNano(),
 		updatedAt: e.UpdatedAt.UnixNano(),
 	}
 }
@@ -42,19 +47,25 @@ func newNotifyTracker() *notifyTracker {
 
 const notifySeenTTL = 10 * time.Minute
 
-func (t *notifyTracker) gcLocked(now time.Time) {
+func (t *notifyTracker) lock() time.Time {
+	t.mu.Lock()
+	now := time.Now()
 	for k, at := range t.seen {
 		if now.Sub(at) > notifySeenTTL {
 			delete(t.seen, k)
 		}
 	}
+	return now
 }
 
-func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
-	t.mu.Lock()
+type notifyClaim struct {
+	t     *notifyTracker
+	hints []index.Entry
+}
+
+func (t *notifyTracker) claim(hints []index.Entry) notifyClaim {
+	t.lock()
 	defer t.mu.Unlock()
-	now := time.Now()
-	t.gcLocked(now)
 	var out []index.Entry
 	for _, h := range hints {
 		k := contentKeyFrom(h)
@@ -66,17 +77,15 @@ func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
 		t.inflight[k] = struct{}{}
 		out = append(out, h)
 	}
-	return out
+	return notifyClaim{t: t, hints: out}
 }
 
 func (t *notifyTracker) mark(hints []index.Entry) {
 	if len(hints) == 0 {
 		return
 	}
-	t.mu.Lock()
+	now := t.lock()
 	defer t.mu.Unlock()
-	now := time.Now()
-	t.gcLocked(now)
 	for _, h := range hints {
 		k := contentKeyFrom(h)
 		t.seen[k] = now
@@ -84,14 +93,18 @@ func (t *notifyTracker) mark(hints []index.Entry) {
 	}
 }
 
-func (t *notifyTracker) release(hints []index.Entry) {
-	if len(hints) == 0 {
+func (c notifyClaim) confirm() {
+	c.t.mark(c.hints)
+}
+
+func (c notifyClaim) release() {
+	if len(c.hints) == 0 {
 		return
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, h := range hints {
-		delete(t.inflight, contentKeyFrom(h))
+	c.t.lock()
+	defer c.t.mu.Unlock()
+	for _, h := range c.hints {
+		delete(c.t.inflight, contentKeyFrom(h))
 	}
 }
 
@@ -104,13 +117,14 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 		return false
 	}
 
-	var toSend []index.Entry
+	var claim notifyClaim
 	if len(hints) > 0 {
-		toSend = d.notifySeen.claim(hints)
-		if len(toSend) == 0 {
+		claim = d.notifySeen.claim(hints)
+		if len(claim.hints) == 0 {
 			return false
 		}
 	}
+	toSend := claim.hints
 
 	d.log.Debug("notify fan-out", "peers", len(sessions), "hints", len(toSend))
 
@@ -138,7 +152,7 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 			}
 			anyOK.Store(true)
 			if len(toSend) > 0 {
-				d.notifySeen.mark(toSend)
+				claim.confirm()
 			}
 		})
 	}
@@ -146,7 +160,7 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 		d.notifyWG.Go(func() {
 			batchWG.Wait()
 			if !anyOK.Load() {
-				d.notifySeen.release(toSend)
+				claim.release()
 			}
 		})
 	}

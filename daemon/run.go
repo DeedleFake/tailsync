@@ -37,7 +37,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return fmt.Errorf("open sync root: %w", err)
 	}
 	d.root = root
+	stopWatch := func() {}
 	defer func() {
+		stopWatch()
+		d.closeMesh()
+		d.streamWG.Wait()
+		d.pullWG.Wait()
+		d.notifyWG.Wait()
+		d.closeNetworkBackend()
 		_ = root.Close()
 		d.root = nil
 	}()
@@ -50,30 +57,22 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.idx = idx
 	d.nodeID = d.cfg.Hostname
 
+	hooks := d.cfg.hooks
 	changed, hints, err := d.reconcile(ctx)
 	if err != nil {
 		return fmt.Errorf("initial reconcile: %w", err)
 	}
-	if d.cfg.AfterReconcile != nil {
-		d.cfg.AfterReconcile(changed)
+	if hooks.AfterReconcile != nil {
+		hooks.AfterReconcile(changed)
 	}
 
 	if err := d.listen(ctx); err != nil {
 		return err
 	}
 
-	defer func() {
-		d.closeMesh()
-		d.streamWG.Wait()
-		d.pullWG.Wait()
-		d.notifyWG.Wait()
-		d.closeNetworkBackend()
-	}()
-
 	needReconcile := newSignal()
 
-	stopWatch := d.startFSWatch(ctx, needReconcile.request)
-	defer stopWatch()
+	stopWatch = d.startFSWatch(ctx, needReconcile.request)
 
 	d.log.Info("tailsync started",
 		"dir", d.cfg.Dir,
@@ -104,8 +103,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 			case <-d.needPull:
 			}
 			d.pullPeers(ctx)
-			if d.cfg.AfterSyncPeers != nil {
-				d.cfg.AfterSyncPeers()
+			if hooks.AfterSyncPeers != nil {
+				hooks.AfterSyncPeers()
 			}
 		}
 	})
@@ -114,8 +113,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.mesh.KickDiscovery()
 	}
 	if changed {
-		if d.scheduleNotify(ctx, hints) && d.cfg.AfterNotify != nil {
-			d.cfg.AfterNotify()
+		if d.scheduleNotify(ctx, hints) && hooks.AfterNotify != nil {
+			hooks.AfterNotify()
 		}
 	}
 	d.requestPull()
@@ -126,12 +125,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.log.Error("reconcile", "err", err)
 			return
 		}
-		if d.cfg.AfterReconcile != nil {
-			d.cfg.AfterReconcile(changed)
+		if hooks.AfterReconcile != nil {
+			hooks.AfterReconcile(changed)
 		}
 		if changed {
-			if d.scheduleNotify(ctx, hints) && d.cfg.AfterNotify != nil {
-				d.cfg.AfterNotify()
+			if d.scheduleNotify(ctx, hints) && hooks.AfterNotify != nil {
+				hooks.AfterNotify()
 			}
 		}
 	}
@@ -140,11 +139,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			d.log.Info("shutting down")
-			d.syncMu.Lock()
-			if err := d.idx.Save(); err != nil {
+			tx := d.lockSync()
+			if err := tx.save(); err != nil {
 				d.log.Error("save index on shutdown", "err", err)
 			}
-			d.syncMu.Unlock()
+			tx.unlock()
 			return nil
 		case <-scanTick.C:
 			doReconcile()
