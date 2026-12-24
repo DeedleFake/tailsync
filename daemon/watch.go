@@ -11,7 +11,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
-	"deedles.dev/tailsync/internal/pathutil"
+	"deedles.dev/tailsync/internal/index"
 )
 
 // watchIgnore reports whether an absolute path under the sync root should be
@@ -31,7 +31,7 @@ func watchIgnore(root, name string) bool {
 		return true
 	}
 	for part := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
-		if pathutil.IsReservedComponent(part) {
+		if index.IsReserved(part) {
 			return true
 		}
 	}

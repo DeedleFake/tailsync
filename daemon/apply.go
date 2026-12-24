@@ -12,10 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"deedles.dev/tailsync/internal/atomicfile"
 	"deedles.dev/tailsync/internal/delta"
 	"deedles.dev/tailsync/internal/index"
-	"deedles.dev/tailsync/internal/pathutil"
 	"deedles.dev/tailsync/internal/peer"
 	"deedles.dev/tailsync/internal/proto"
 )
@@ -237,7 +235,7 @@ func (d *Daemon) fetchManifest(ctx context.Context, sess *peer.Session) ([]index
 // during the unlocked pull; commits re-take syncMu. Reconcile may run on the
 // main loop concurrently with pull (serialized with apply commits via syncMu).
 func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote index.Entry) (bool, error) {
-	rel, err := pathutil.CleanRel(remote.Path)
+	rel, err := index.CleanRel(remote.Path)
 	if err != nil {
 		return false, fmt.Errorf("reject path: %w", err)
 	}
@@ -453,7 +451,7 @@ func (d *Daemon) commitContent(re index.Entry, data []byte, got string) (bool, e
 	}
 
 	mode := fileMode(re.Mode)
-	if err := atomicfile.WriteFileRoot(d.root, re.Path, data, mode); err != nil {
+	if err := index.WriteFile(d.root, re.Path, data, mode); err != nil {
 		return false, err
 	}
 	// Always commit content after a successful write so scan cannot promote the

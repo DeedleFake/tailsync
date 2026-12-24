@@ -12,7 +12,6 @@ import (
 
 	"deedles.dev/tailsync/daemon"
 	"deedles.dev/tailsync/internal/index"
-	"deedles.dev/tailsync/internal/scan"
 )
 
 func waitFile(t *testing.T, path, want string, timeout time.Duration, errCh ...<-chan error) {
@@ -259,12 +258,12 @@ func TestReconcileOfflineDeleteViaIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
-	res, err := scan.Scan(context.Background(), r, idx, nil)
+	res, err := idx.Scan(context.Background(), r, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Changes) != 1 || res.Changes[0].Kind != scan.Deleted {
-		t.Fatalf("%+v", res.Changes)
+	if len(res) != 1 || res[0].Kind != index.Deleted {
+		t.Fatalf("%+v", res)
 	}
 }
 

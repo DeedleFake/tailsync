@@ -9,7 +9,6 @@ import (
 
 	"deedles.dev/tailsync/internal/delta"
 	"deedles.dev/tailsync/internal/index"
-	"deedles.dev/tailsync/internal/pathutil"
 	"deedles.dev/tailsync/internal/peer"
 	"deedles.dev/tailsync/internal/proto"
 )
@@ -149,7 +148,7 @@ func (d *Daemon) readFileLimited(rel string) ([]byte, os.FileInfo, error) {
 // last scan, so clients fail fast instead of transferring stale bytes.
 // The returned path is the cleaned relative form used for Root I/O.
 func (d *Daemon) serveEntry(ctx context.Context, rel string) (index.Entry, string, error) {
-	rel, err := pathutil.CleanRel(rel)
+	rel, err := index.CleanRel(rel)
 	if err != nil {
 		return index.Entry{}, "", err
 	}
