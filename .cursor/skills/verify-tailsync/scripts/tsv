@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# tsv: launch, drive, and tear down a two-node tailsync mesh in -plain mode.
-# Run from anywhere inside the tailsync checkout. See ../SKILL.md.
 set -euo pipefail
 
 SCRATCH_ROOT=${TSV_SCRATCH_ROOT:-${TMPDIR:-/tmp}/tailsync-verify}

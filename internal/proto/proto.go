@@ -1,5 +1,3 @@
-// Package proto defines the tailsync peer wire protocol: length-prefixed JSON
-// headers with optional binary payloads.
 package proto
 
 import (
@@ -12,14 +10,10 @@ import (
 	"deedles.dev/tailsync/internal/index"
 )
 
-// Version is negotiated once per connection in Hello. Version 2 introduced
-// connection-scoped Hello with one-off op streams; version 1 is not supported.
 const Version = 2
 
-// MaxMessageSize caps a single framed message (headers + payload).
 const MaxMessageSize = 64 << 20
 
-// Type identifies a message.
 type Type string
 
 const (
@@ -32,10 +26,8 @@ const (
 	TypeManifestReq      Type = "manifest_req"
 	TypeFileReq          Type = "file_req"
 	TypeFileData         Type = "file_data"
-	// TypeDeltaReq carries the client's block signature; the server answers
-	// with TypeDelta.
-	TypeDeltaReq Type = "delta_req"
-	TypeDelta    Type = "delta"
+	TypeDeltaReq         Type = "delta_req"
+	TypeDelta            Type = "delta"
 	// TypeNotify is a best-effort wake-up with optional hints in Entries.
 	// The receiver pulls a manifest; correctness never depends on notify.
 	TypeNotify   Type = "notify"
@@ -67,7 +59,6 @@ type Header struct {
 	BlockSize int           `json:"block_size,omitempty"`
 }
 
-// Message is a decoded header plus optional binary payload.
 type Message struct {
 	Header  Header
 	Payload []byte
@@ -96,7 +87,6 @@ func Encode(w io.Writer, msg Message) error {
 	return nil
 }
 
-// Decode reads one framed message from r, enforcing MaxMessageSize.
 func Decode(r io.Reader) (Message, error) {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
@@ -149,58 +139,44 @@ func file(t Type, path string, e index.Entry, payload []byte) Message {
 	}
 }
 
-// NewHello opens a connection. port is the sender's listen port.
 func NewHello(nodeID string, port int) Message { return ident(TypeHello, nodeID, port, nil) }
 
-// NewHelloOK accepts a connection. port is the responder's listen port.
 func NewHelloOK(nodeID string, port int) Message { return ident(TypeHelloOK, nodeID, port, nil) }
 
-// NewAlreadyConnected rejects a redundant connection during Hello.
 func NewAlreadyConnected(nodeID string, port int) Message {
 	return ident(TypeAlreadyConnected, nodeID, port, nil)
 }
 
-// NewNotify is a soft wake-up with optional, non-authoritative hints.
 func NewNotify(nodeID string, port int, hints []index.Entry) Message {
 	return ident(TypeNotify, nodeID, port, hints)
 }
 
-// NewNotifyOK acknowledges a notify.
 func NewNotifyOK(nodeID string, port int) Message { return ident(TypeNotifyOK, nodeID, port, nil) }
 
-// NewManifest carries index entries.
 func NewManifest(entries []index.Entry) Message {
 	return Message{Header: Header{Type: TypeManifest, Entries: entries}}
 }
 
-// NewManifestReq requests the peer's manifest.
 func NewManifestReq() Message { return Message{Header: Header{Type: TypeManifestReq}} }
 
-// NewFileReq requests a full file by path.
 func NewFileReq(path, hash string) Message {
 	return Message{Header: Header{Type: TypeFileReq, Path: path, Hash: hash}}
 }
 
-// NewFileData sends full file contents.
 func NewFileData(path string, e index.Entry, data []byte) Message {
 	return file(TypeFileData, path, e, data)
 }
 
-// NewDeltaReq asks the peer for a delta against the given signature.
 func NewDeltaReq(path, wantHash string, blockSize int, sig []byte) Message {
 	return Message{Header: Header{Type: TypeDeltaReq, Path: path, Hash: wantHash, BlockSize: blockSize}, Payload: sig}
 }
 
-// NewDelta sends a delta payload for path.
 func NewDelta(path string, e index.Entry, delta []byte) Message {
 	return file(TypeDelta, path, e, delta)
 }
 
-// NewError reports a failure.
 func NewError(err string) Message { return Message{Header: Header{Type: TypeError, Error: err}} }
 
-// NewPing is an application-level heartbeat request.
 func NewPing() Message { return Message{Header: Header{Type: TypePing}} }
 
-// NewPong answers a ping.
 func NewPong() Message { return Message{Header: Header{Type: TypePong}} }

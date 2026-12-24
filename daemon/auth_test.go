@@ -22,7 +22,7 @@ func TestAuthURLTrackerDedup(t *testing.T) {
 
 	tr.observe("")
 	tr.observe("https://login.tailscale.com/a/one")
-	tr.observe("https://login.tailscale.com/a/one") // same — skip
+	tr.observe("https://login.tailscale.com/a/one")
 	tr.observe("https://login.tailscale.com/a/two")
 	tr.observe("https://login.tailscale.com/a/two")
 	tr.observe("")
@@ -46,13 +46,11 @@ func TestAuthURLFromNotify(t *testing.T) {
 	if got := authURLFromNotify(ipn.Notify{BrowseToURL: &browse}); got != browse {
 		t.Fatalf("browse: %q", got)
 	}
-	// Empty BrowseToURL falls through to InitialStatus.
 	empty := ""
 	st := &ipnstate.Status{AuthURL: "https://login.tailscale.com/a/status"}
 	if got := authURLFromNotify(ipn.Notify{BrowseToURL: &empty, InitialStatus: st}); got != st.AuthURL {
 		t.Fatalf("status fallback: %q", got)
 	}
-	// Non-empty BrowseToURL wins over InitialStatus.
 	if got := authURLFromNotify(ipn.Notify{BrowseToURL: &browse, InitialStatus: st}); got != browse {
 		t.Fatalf("browse preferred: %q", got)
 	}
@@ -76,7 +74,6 @@ func TestAuthURLToObserveSkipsRunning(t *testing.T) {
 	if got := authURLToObserve(nil); got != "" {
 		t.Fatalf("nil: %q", got)
 	}
-	// Running with leftover AuthURL must not be observed.
 	st := &ipnstate.Status{
 		BackendState: "Running",
 		AuthURL:      "https://login.tailscale.com/a/stale",
@@ -84,7 +81,6 @@ func TestAuthURLToObserveSkipsRunning(t *testing.T) {
 	if got := authURLToObserve(st); got != "" {
 		t.Fatalf("Running should skip AuthURL, got %q", got)
 	}
-	// NeedsLogin with AuthURL is observed.
 	st.BackendState = "NeedsLogin"
 	if got := authURLToObserve(st); got != st.AuthURL {
 		t.Fatalf("NeedsLogin: %q", got)
@@ -104,7 +100,6 @@ func TestNotifyBackendRunning(t *testing.T) {
 	if notifyBackendRunning(ipn.Notify{State: &needs}) {
 		t.Fatal("NeedsLogin")
 	}
-	// InitialStatus Running (even with AuthURL) counts as running.
 	if !notifyBackendRunning(ipn.Notify{
 		InitialStatus: &ipnstate.Status{
 			BackendState: "Running",

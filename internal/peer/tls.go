@@ -15,9 +15,6 @@ import (
 // Required by quic-go; not a wire-protocol version (that is proto.Version).
 const ALPN = "tailsync"
 
-// ServerTLS builds an ephemeral self-signed server certificate. Peer
-// authentication is the tailnet (or localhost in plain tests); the cert only
-// satisfies QUIC/TLS requirements. Clients skip verification.
 func ServerTLS() (*tls.Config, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -47,7 +44,7 @@ func ServerTLS() (*tls.Config, error) {
 
 func clientTLS() *tls.Config {
 	return &tls.Config{
-		InsecureSkipVerify: true, // tailnet (or localhost test) provides peer trust
+		InsecureSkipVerify: true,
 		NextProtos:         []string{ALPN},
 		MinVersion:         tls.VersionTLS13,
 	}

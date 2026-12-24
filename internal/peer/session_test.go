@@ -44,8 +44,6 @@ func TestOpenStreamOnClosedSession(t *testing.T) {
 	}
 }
 
-// TestOpenStreamDeadlineDoesNotInvalidate uses a live QUIC session: a caller
-// deadline on OpenStream must not tear down the session; a later open succeeds.
 func TestOpenStreamDeadlineDoesNotInvalidate(t *testing.T) {
 	client, _, cleanup := liveQUICSession(t)
 	defer cleanup()
@@ -69,7 +67,6 @@ func TestOpenStreamDeadlineDoesNotInvalidate(t *testing.T) {
 		t.Fatal("soft deadline must not Invalidate session")
 	}
 
-	// Session remains usable for a subsequent open.
 	sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer scancel()
 	stream, err := client.OpenStream(sctx)
@@ -82,8 +79,6 @@ func TestOpenStreamDeadlineDoesNotInvalidate(t *testing.T) {
 	}
 }
 
-// TestOpenStreamHardErrorInvalidates closes the underlying QUIC conn so open
-// fails hard; the session must Invalidate (unhealthy + closed).
 func TestOpenStreamHardErrorInvalidates(t *testing.T) {
 	client, _, cleanup := liveQUICSession(t)
 	defer cleanup()
@@ -120,12 +115,9 @@ func TestInvalidateMarksUnhealthyAndCloses(t *testing.T) {
 	if !s.Closed() {
 		t.Fatal("want closed after Invalidate")
 	}
-	// Idempotent.
 	s.Invalidate()
 }
 
-// TestSpawnStreamHandlerAfterCloseDoesNotAdd ensures Close's Wait cannot race
-// an Add from a late Accept: closed under mu blocks registration.
 func TestSpawnStreamHandlerAfterCloseDoesNotAdd(t *testing.T) {
 	s := newSession("b", "a", "", false, nil, slog.Default(), nil)
 	s.Close()
@@ -140,13 +132,11 @@ func TestSpawnStreamHandlerAfterCloseDoesNotAdd(t *testing.T) {
 	s.spawnStreamHandler(c1, func(ctx context.Context, sess *Session, first proto.Message, stream net.Conn) {
 		ran.Store(true)
 	})
-	// Give a late handler a moment to mis-fire if registration was wrong.
 	time.Sleep(30 * time.Millisecond)
 	if ran.Load() {
 		t.Fatal("handler must not run after Close")
 	}
 
-	// Second Close must not hang waiting for a phantom Add.
 	done := make(chan struct{})
 	go func() {
 		s.Close()
@@ -159,8 +149,6 @@ func TestSpawnStreamHandlerAfterCloseDoesNotAdd(t *testing.T) {
 	}
 }
 
-// liveQUICSession dials a local QUIC peer and returns client/server Sessions
-// bound to the connection. cleanup closes both endpoints.
 func liveQUICSession(t *testing.T) (client, server *Session, cleanup func()) {
 	t.Helper()
 	serverTLS := testTLS(t)

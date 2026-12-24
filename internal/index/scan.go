@@ -13,7 +13,6 @@ import (
 	"time"
 )
 
-// ChangeKind classifies a local filesystem change relative to the index.
 type ChangeKind string
 
 const (
@@ -22,19 +21,11 @@ const (
 	Deleted  ChangeKind = "deleted"
 )
 
-// Change is one path-level difference between disk and index.
 type Change struct {
 	Kind  ChangeKind
 	Entry Entry
 }
 
-// Scan walks root and returns how disk differs from the index, without
-// mutating it. now stamps UpdatedAt and DeletedAt.
-//
-// Only regular files are synchronized; empty directories, symlinks, and
-// special files are skipped. A live entry's hash is reused when size and
-// mtime still match, so a rewrite that preserves mtime goes unnoticed until
-// some other metadata changes.
 func (idx *Index) Scan(ctx context.Context, root *os.Root, now time.Time) ([]Change, error) {
 	idx.mu.RLock()
 	known := maps.Clone(idx.files)
@@ -109,9 +100,6 @@ func (idx *Index) Scan(ctx context.Context, root *os.Root, now time.Time) ([]Cha
 	return changes, nil
 }
 
-// Apply stores each change that still wins against the current entry, so a
-// peer update that landed after Scan started is not clobbered. It returns
-// the applied entries.
 func (idx *Index) Apply(changes []Change) []Entry {
 	var applied []Entry
 	for _, c := range changes {
@@ -122,8 +110,6 @@ func (idx *Index) Apply(changes []Change) []Entry {
 	return applied
 }
 
-// stampUpdatedAt returns max(now, modTime, prev+1ns) so a local change always
-// advances past the prior entry, even under mild clock skew.
 func stampUpdatedAt(now, modTime, prev time.Time) time.Time {
 	t := now
 	if modTime.After(t) {

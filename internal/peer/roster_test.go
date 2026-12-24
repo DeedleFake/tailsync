@@ -19,12 +19,10 @@ func TestRosterInstallAccept(t *testing.T) {
 
 func TestRosterRejectHealthyRedundant(t *testing.T) {
 	r := NewRoster()
-	// a < b so preferred dialer is a. Existing is dialer (a dialed b).
 	cur := &Session{nodeID: "b", localID: "a", dialer: true, addr: "1"}
 	cur.healthy.Store(true)
 	r.Install(cur)
 
-	// New inbound (b dialed a) — preferred dialer is a, so keep existing.
 	neu := &Session{nodeID: "b", localID: "a", dialer: false, addr: "2"}
 	neu.healthy.Store(true)
 	ok, old := r.Install(neu)
@@ -55,13 +53,10 @@ func TestRosterReplaceUnhealthy(t *testing.T) {
 
 func TestRosterRacePrefersSmallerDialer(t *testing.T) {
 	r := NewRoster()
-	// local=a, remote=b, a < b → preferred dialer a.
-	// Existing is inbound (b dialed) — not preferred.
 	cur := &Session{nodeID: "b", localID: "a", dialer: false, addr: "1"}
 	cur.healthy.Store(true)
 	r.Install(cur)
 
-	// New outbound (a dialed) — preferred.
 	neu := &Session{nodeID: "b", localID: "a", dialer: true, addr: "2"}
 	neu.healthy.Store(true)
 	ok, old := r.Install(neu)
@@ -89,7 +84,6 @@ func TestRosterHealthy(t *testing.T) {
 }
 
 func TestPreferNewSession(t *testing.T) {
-	// a < b: preferred dialer is a
 	outbound := &Session{nodeID: "b", localID: "a", dialer: true}
 	inbound := &Session{nodeID: "b", localID: "a", dialer: false}
 	if !preferNewSession(outbound, inbound) {

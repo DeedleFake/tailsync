@@ -11,8 +11,6 @@ import (
 	"tailscale.com/tsnet"
 )
 
-// authURLTracker deduplicates AuthURL deliveries so status re-observations
-// do not spam the same login URL.
 type authURLTracker struct {
 	mu      sync.Mutex
 	lastURL string
@@ -23,8 +21,6 @@ func newAuthURLTracker(emit func(url string)) *authURLTracker {
 	return &authURLTracker{emit: emit}
 }
 
-// observe delivers url to the callback when non-empty and distinct from the
-// last delivered URL. Safe for concurrent use.
 func (t *authURLTracker) observe(url string) {
 	if url == "" {
 		return
@@ -39,8 +35,6 @@ func (t *authURLTracker) observe(url string) {
 	t.emit(url)
 }
 
-// authURLFromNotify extracts a browser login URL from an IPN bus notification.
-// Prefers BrowseToURL (structured “open browser now”), then InitialStatus.AuthURL.
 func authURLFromNotify(n ipn.Notify) string {
 	if n.BrowseToURL != nil {
 		if u := *n.BrowseToURL; u != "" {
@@ -55,12 +49,10 @@ func authURLFromNotify(n ipn.Notify) string {
 	return ""
 }
 
-// backendRunning reports whether status indicates the node is Running.
 func backendRunning(st *ipnstate.Status) bool {
 	return st != nil && st.BackendState == "Running"
 }
 
-// notifyBackendRunning reports whether an IPN notify indicates Running.
 func notifyBackendRunning(n ipn.Notify) bool {
 	if n.State != nil && *n.State == ipn.Running {
 		return true
@@ -68,8 +60,6 @@ func notifyBackendRunning(n ipn.Notify) bool {
 	return n.InitialStatus != nil && backendRunning(n.InitialStatus)
 }
 
-// authURLToObserve returns a login URL from status only when the backend is
-// not already Running (avoids post-success AuthURL leftovers).
 func authURLToObserve(st *ipnstate.Status) string {
 	if st == nil || backendRunning(st) {
 		return ""
@@ -77,22 +67,12 @@ func authURLToObserve(st *ipnstate.Status) string {
 	return st.AuthURL
 }
 
-// watchTSNetAuthURL watches LocalAPI / IPN status during tsnet bring-up and
-// invokes the tracker when an AuthURL appears. Stops when ctx is canceled or
-// the backend reaches Running. Prefer structured bus notifications; poll
-// Status as a backup (same source tsnet’s printAuthURLLoop uses).
-//
-// On return (cancel or Running), nested bus watching has been joined so the
-// caller may Close the tsnet server without racing LocalClient use, and
-// OnAuthURL will not be invoked after this function returns.
 func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker *authURLTracker) {
 	lc, err := waitLocalClient(ctx, s)
 	if err != nil {
 		return
 	}
 
-	// Primary path: IPN bus (BrowseToURL / initial status).
-	// Local cancel joins the bus goroutine on every exit (Running, parent cancel).
 	busCtx, busCancel := context.WithCancel(ctx)
 	busDone := make(chan struct{})
 	go func() {
@@ -104,9 +84,6 @@ func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker
 		<-busDone
 	}()
 
-	// Backup: periodic Status.AuthURL (covers delayed URL assignment). When
-	// the bus ends (error or Running), keep polling until ctx cancel or
-	// Running so a late AuthURL still surfaces before Up returns.
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	wake := busDone
@@ -122,8 +99,6 @@ func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker
 }
 
 func waitLocalClient(ctx context.Context, s *tsnet.Server) (*local.Client, error) {
-	// LocalClient becomes available once tsnet.Start has finished init.
-	// Up and this watcher race Start; retry until ready or ctx cancel.
 	if lc, err := s.LocalClient(); err == nil {
 		return lc, nil
 	}
@@ -154,14 +129,12 @@ func (d *Daemon) watchIPNAuthBus(ctx context.Context, lc *local.Client, tracker 
 		if err != nil {
 			return
 		}
-		// Running first: never observe AuthURL after successful login.
 		if notifyBackendRunning(n) {
 			return
 		}
 		if u := authURLFromNotify(n); u != "" {
 			tracker.observe(u)
 		}
-		// When NeedsLogin, also fetch Status for AuthURL (may lag BrowseToURL).
 		if n.State != nil && *n.State == ipn.NeedsLogin {
 			if d.pollAuthStatus(ctx, lc, tracker) {
 				return
@@ -170,8 +143,6 @@ func (d *Daemon) watchIPNAuthBus(ctx context.Context, lc *local.Client, tracker 
 	}
 }
 
-// pollAuthStatus observes AuthURL from Status when not Running.
-// Returns true when Running (caller should stop watching).
 func (d *Daemon) pollAuthStatus(ctx context.Context, lc *local.Client, tracker *authURLTracker) bool {
 	st, err := lc.StatusWithoutPeers(ctx)
 	if err != nil {

@@ -19,7 +19,7 @@ func TestEncodingGolden(t *testing.T) {
 	random := func(n int) []byte {
 		b := make([]byte, n)
 		for i := range b {
-			b[i] = byte(rng.UintN(4)) // small alphabet: many weak-sum collisions
+			b[i] = byte(rng.UintN(4))
 		}
 		return b
 	}

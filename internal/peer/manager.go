@@ -1,5 +1,3 @@
-// Package peer implements persistent QUIC peer connections: shared UDP
-// transports, connection-scoped Hello, roster coordination, and discovery.
 package peer
 
 import (
@@ -17,7 +15,6 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// Manager owns the endpoint, roster, discovery, and connection lifecycle.
 type Manager struct {
 	cfg      Config
 	endpoint *Endpoint
@@ -25,20 +22,12 @@ type Manager struct {
 	disc     *Discovery
 	log      *slog.Logger
 
-	// ResolveAddr optionally maps host:port to a concrete net.Addr (tsnet).
-	// When nil, the address is parsed or resolved with the system resolver.
 	ResolveAddr func(ctx context.Context, addr string) (net.Addr, error)
 
-	// VerifyRemoteID optionally validates a Hello NodeID against the remote
-	// UDP address (e.g. Tailscale WhoIs). When set, mismatched claims are
-	// rejected. Plain/local tests leave this nil.
 	VerifyRemoteID func(ctx context.Context, remoteAddr, claimedNodeID string) error
 
-	// OnStream is invoked for each inbound application stream after the first
-	// message has been decoded (Ping is handled internally).
 	OnStream StreamHandler
 
-	// OnPeerUp is called after a session is installed (inbound or outbound).
 	OnPeerUp func(s *Session)
 
 	mu     sync.Mutex
@@ -47,7 +36,6 @@ type Manager struct {
 	wg     sync.WaitGroup
 }
 
-// Config configures the peer manager. Zero durations and counts use defaults.
 type Config struct {
 	NodeID    string
 	Port      int
@@ -61,8 +49,6 @@ type Config struct {
 	HeartbeatInterval    time.Duration
 	HeartbeatTimeout     time.Duration
 
-	// Candidates returns host:port dial targets (status Online, pins).
-	// Required for discovery.
 	Candidates func(ctx context.Context) []string
 }
 
@@ -73,7 +59,6 @@ func positive[T int | time.Duration](v, def T) T {
 	return v
 }
 
-// NewManager builds a manager (does not start accept/discovery).
 func NewManager(cfg Config) (*Manager, error) {
 	if cfg.NodeID == "" {
 		return nil, fmt.Errorf("node id is required")
@@ -98,15 +83,12 @@ func NewManager(cfg Config) (*Manager, error) {
 	return m, nil
 }
 
-// Endpoint returns the shared transport endpoint.
 func (m *Manager) Endpoint() *Endpoint { return m.endpoint }
 
-// AddPacketConn registers a shared UDP socket for listen+dial.
 func (m *Manager) AddPacketConn(pc net.PacketConn) error {
 	return m.endpoint.AddPacketConn(pc)
 }
 
-// Start begins accept and discovery loops. Call after adding PacketConns.
 func (m *Manager) Start(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -119,16 +101,12 @@ func (m *Manager) Start(ctx context.Context) {
 	m.wg.Go(func() { m.disc.Run(runCtx) })
 }
 
-// KickDiscovery requests a non-blocking discovery pass (coalesced).
 func (m *Manager) KickDiscovery() { m.disc.Kick() }
 
-// Sessions returns the healthy peer sessions.
 func (m *Manager) Sessions() []*Session { return m.roster.Healthy() }
 
-// Session returns the session for nodeID, if any.
 func (m *Manager) Session(nodeID string) *Session { return m.roster.Get(nodeID) }
 
-// Close stops loops, closes sessions, and shuts down the endpoint.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	if m.cancel != nil {
@@ -163,13 +141,11 @@ func (m *Manager) acceptLoop(ctx context.Context) {
 func (m *Manager) handleInbound(ctx context.Context, qconn *quic.Conn) {
 	remote := qconn.RemoteAddr().String()
 
-	// decide is advisory (TOCTOU); Install is authoritative for roster races.
 	decide := func(remoteID string) bool {
 		cur := m.roster.Get(remoteID)
 		if cur == nil || !cur.Healthy() {
 			return true
 		}
-		// Healthy existing: allow only if the remote is the preferred dialer.
 		return PreferredDialer(m.cfg.NodeID, remoteID) == remoteID
 	}
 	verify := func(ctx context.Context, remoteID string) error {
@@ -212,7 +188,6 @@ func (m *Manager) dialAndInstall(ctx context.Context, target string) error {
 	if err != nil {
 		return err
 	}
-	// After installAndActivate, the session owns (and closes) qconn.
 	ownConn := true
 	defer func() {
 		if ownConn {
@@ -247,9 +222,6 @@ func (m *Manager) dialAndInstall(ctx context.Context, target string) error {
 	return nil
 }
 
-// installAndActivate installs sess into the roster, tears down any replaced
-// session, and starts serve/heartbeat only if sess is still the roster entry.
-// On reject or lost race, sess is closed without roster onClose.
 func (m *Manager) installAndActivate(ctx context.Context, sess *Session) error {
 	ok, old := m.roster.Install(sess)
 	if !ok {
@@ -290,10 +262,6 @@ func (m *Manager) dialQUIC(ctx context.Context, addr string) (*quic.Conn, error)
 	return m.endpoint.Dial(dctx, raddr)
 }
 
-// activateIfCurrent starts serve/heartbeat only if sess is still the roster
-// entry (another install may have won the race after our Install returned).
-// It re-checks after starting loops so a concurrent Install that replaced or
-// closed sess cannot leave a dead session reported as active.
 func (m *Manager) activateIfCurrent(ctx context.Context, sess *Session) bool {
 	if !m.stillCurrent(sess) {
 		m.discardSession(sess)
@@ -319,8 +287,6 @@ func (m *Manager) stillCurrent(sess *Session) bool {
 	return m.roster.Get(sess.nodeID) == sess
 }
 
-// discardSession drops sess without firing roster onClose, removing it if it
-// is still mapped so a closed session cannot linger in the roster.
 func (m *Manager) discardSession(sess *Session) {
 	sess.setOnClose(nil)
 	m.roster.RemoveIfCurrent(sess)
@@ -332,7 +298,6 @@ func (m *Manager) onSessionClose(sess *Session) {
 		return
 	}
 	m.log.Info("peer disconnected", "peer", sess.nodeID, "addr", sess.addr)
-	// Re-enter discovery for this address after a short backoff.
 	if sess.addr != "" {
 		m.disc.softFail(sess.addr)
 	}

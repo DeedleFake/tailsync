@@ -20,19 +20,11 @@ func (d *Daemon) setConnDeadline(conn net.Conn, ctx context.Context) {
 	_ = conn.SetDeadline(deadline)
 }
 
-// onPeerStream serves one inbound op stream on an established peer session.
-// Hello is connection-scoped and Ping is answered in the peer package, so
-// first is Notify, ManifestReq, FileReq, or DeltaReq.
-//
-// streamWG here is intentional and distinct from Session.streamWG: the session
-// Wait drains dispatch; this Wait (after mesh close) keeps Root/index live for
-// finishing serve work.
 func (d *Daemon) onPeerStream(ctx context.Context, s *peer.Session, first proto.Message, conn net.Conn) {
 	d.streamWG.Add(1)
 	defer d.streamWG.Done()
 	defer conn.Close()
 	d.setConnDeadline(conn, ctx)
-	// Trust session identity only (Hello NodeID), never message header overrides.
 	remote := s.NodeID()
 
 	switch first.Header.Type {
@@ -42,7 +34,6 @@ func (d *Daemon) onPeerStream(ctx context.Context, s *peer.Session, first proto.
 		d.log.Debug("inbound notify", "peer", remote, "hints", len(first.Header.Entries))
 
 	case proto.TypeManifestReq, proto.TypeFileReq, proto.TypeDeltaReq:
-		// Cap concurrent heavy serve ops (same budget as pull streams).
 		if err := d.serveSem.acquire(ctx); err != nil {
 			_ = proto.Encode(conn, proto.NewError("server busy"))
 			return
@@ -59,7 +50,6 @@ func (d *Daemon) onPeerStream(ctx context.Context, s *peer.Session, first proto.
 	}
 }
 
-// semaphore caps concurrent work; its capacity is the limit.
 type semaphore chan struct{}
 
 func (s semaphore) acquire(ctx context.Context) error {
@@ -96,7 +86,6 @@ func (d *Daemon) checkFileSize(path string, size int64) error {
 	return nil
 }
 
-// readFileLimited reads a file under the sync root after checking size against MaxFileBytes.
 func (d *Daemon) readFileLimited(rel string) ([]byte, error) {
 	fi, err := d.root.Stat(rel)
 	if err != nil {
@@ -108,10 +97,6 @@ func (d *Daemon) readFileLimited(rel string) ([]byte, error) {
 	return d.root.ReadFile(rel)
 }
 
-// serveEntry returns a live index entry after validating path. It refuses the
-// serve (without rehashing) if size/mtime have drifted from the index since the
-// last scan, so clients fail fast instead of transferring stale bytes.
-// The returned path is the cleaned relative form used for Root I/O.
 func (d *Daemon) serveEntry(ctx context.Context, rel string) (index.Entry, string, error) {
 	rel, err := index.CleanRel(rel)
 	if err != nil {
@@ -129,8 +114,6 @@ func (d *Daemon) serveEntry(ctx context.Context, rel string) (index.Entry, strin
 		return index.Entry{}, "", err
 	}
 	if fi.Size() != e.Size || !fi.ModTime().Equal(e.ModTime) {
-		// Disk drifted since last scan; refuse stale serve so clients do not
-		// transfer bytes that fail hash verification.
 		return index.Entry{}, "", fmt.Errorf("file %s changed since last scan; try again after reconcile", rel)
 	}
 	if err := ctx.Err(); err != nil {
@@ -151,10 +134,9 @@ func (d *Daemon) serveFile(ctx context.Context, conn net.Conn, rel string) error
 	return proto.Encode(conn, proto.NewFileData(rel, e, data))
 }
 
-// Block size bounds for untrusted DeltaReq headers (CPU/memory DoS).
 const (
 	minDeltaBlockSize = 256
-	maxDeltaBlockSize = 1 << 20 // 1 MiB
+	maxDeltaBlockSize = 1 << 20
 )
 
 func (d *Daemon) serveDelta(ctx context.Context, conn net.Conn, rel string, wantHash string, blockSize int, sigRaw []byte) error {
@@ -175,7 +157,6 @@ func (d *Daemon) serveDelta(ctx context.Context, conn net.Conn, rel string, want
 		if err != nil {
 			return fmt.Errorf("bad signature: %w", err)
 		}
-		// Prefer the signature's embedded block size; error if header disagrees.
 		if blockSize > 0 && sig.BlockSize > 0 && blockSize != sig.BlockSize {
 			return fmt.Errorf("block size mismatch: header %d signature %d", blockSize, sig.BlockSize)
 		}

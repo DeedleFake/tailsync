@@ -18,7 +18,6 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// testDaemon builds a minimal Daemon with root+index for unit tests (no listen).
 func testDaemon(t *testing.T) *Daemon {
 	t.Helper()
 	dir := t.TempDir()
@@ -43,8 +42,6 @@ func testDaemon(t *testing.T) *Daemon {
 	}
 }
 
-// simulateUnlockedContentApply mirrors applyRemote's unlock-during-pull pattern
-// for content without network: decide under lock → sleep → re-lock → commitContent.
 func simulateUnlockedContentApply(d *Daemon, re index.Entry, data []byte, delay time.Duration) (bool, error) {
 	d.syncMu.Lock()
 	if cur, ok := d.idx.Get(re.Path); ok && !index.Wins(cur, re) {
@@ -161,8 +158,6 @@ func TestFileMode(t *testing.T) {
 	}
 }
 
-// TestConcurrentSamePathCommitLWW races two unlock-style content applies for one
-// path: loser finishes last but must not overwrite the LWW winner on disk/index.
 func TestConcurrentSamePathCommitLWW(t *testing.T) {
 	d := testDaemon(t)
 	path := "conflict.txt"
@@ -189,7 +184,6 @@ func TestConcurrentSamePathCommitLWW(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		// Loser "pulls" longer so it re-locks after the winner commits.
 		_, _ = simulateUnlockedContentApply(d, loser, loserData, 40*time.Millisecond)
 	}()
 	go func() {
@@ -213,15 +207,12 @@ func TestConcurrentSamePathCommitLWW(t *testing.T) {
 	}
 }
 
-// TestConcurrentContentVsTombstone: winning tombstone vs late content pull.
-// Late content must not resurrect the file when the tombstone still wins LWW.
 func TestConcurrentContentVsTombstone(t *testing.T) {
 	d := testDaemon(t)
 	path := "gone.txt"
 	older := time.Now().Add(-time.Hour).UTC()
 	newer := time.Now().UTC()
 
-	// Seed a live file that a late content apply might try to replace.
 	seedData := []byte("seed")
 	seedHash := sha256Hex(seedData)
 	d.syncMu.Lock()
@@ -241,7 +232,7 @@ func TestConcurrentContentVsTombstone(t *testing.T) {
 	lateHash := sha256Hex(lateData)
 	late := index.Entry{
 		Path: path, Hash: lateHash, Size: int64(len(lateData)),
-		UpdatedAt: older.Add(time.Minute), Mode: 0o644, // still loses to tomb
+		UpdatedAt: older.Add(time.Minute), Mode: 0o644,
 	}
 
 	start := make(chan struct{})
@@ -250,7 +241,6 @@ func TestConcurrentContentVsTombstone(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		// Content pull holds no lock during delay; tombstone commits first.
 		_, _ = simulateUnlockedContentApply(d, late, lateData, 40*time.Millisecond)
 	}()
 	go func() {
@@ -272,8 +262,6 @@ func TestConcurrentContentVsTombstone(t *testing.T) {
 	}
 }
 
-// TestPostPullLWWDropLeavesDisk: after a winner is on disk, a late loser's
-// commitContent is a no-op (no write) and disk bytes stay the winner.
 func TestPostPullLWWDropLeavesDisk(t *testing.T) {
 	d := testDaemon(t)
 	path := "stable.txt"
@@ -315,8 +303,6 @@ func TestPostPullLWWDropLeavesDisk(t *testing.T) {
 	}
 }
 
-// TestCommitContentDoesNotClobberUnindexedFile: a local file not yet in the
-// index (scan still pending) must not be overwritten by a winning remote pull.
 func TestCommitContentDoesNotClobberUnindexedFile(t *testing.T) {
 	d := testDaemon(t)
 	path := "new-local.txt"
@@ -352,8 +338,6 @@ func TestCommitContentDoesNotClobberUnindexedFile(t *testing.T) {
 	}
 }
 
-// TestCommitContentDoesNotClobberUnsyncedEdit: index has a live entry but the
-// user edited the file (size drift) before scan. Remote must not overwrite.
 func TestCommitContentDoesNotClobberUnsyncedEdit(t *testing.T) {
 	d := testDaemon(t)
 	path := "edited.txt"
@@ -411,8 +395,6 @@ func TestCommitContentDoesNotClobberUnsyncedEdit(t *testing.T) {
 	}
 }
 
-// TestDeleteLiveDoesNotRemoveUnsyncedEdit: a winning remote tombstone must not
-// delete a local file that has drifted from the index.
 func TestDeleteLiveDoesNotRemoveUnsyncedEdit(t *testing.T) {
 	d := testDaemon(t)
 	path := "keep-me.txt"

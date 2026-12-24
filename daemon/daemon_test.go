@@ -52,8 +52,6 @@ func waitGone(t *testing.T, path string, timeout time.Duration) {
 	}
 }
 
-// TestTwoNodesPlain spins up two daemons on localhost QUIC and verifies
-// file sync, content update, and deletion propagation.
 func TestTwoNodesPlain(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -64,7 +62,6 @@ func TestTwoNodesPlain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unique high ports per test run to reduce collisions.
 	portA := 19010 + (os.Getpid() % 1000)
 	portB := portA + 1
 
@@ -110,13 +107,11 @@ func TestTwoNodesPlain(t *testing.T) {
 
 	waitFile(t, filepath.Join(dirB, "hello.txt"), "hello", 15*time.Second, errA, errB)
 
-	// Modify on A; scan + sync should pull to B.
 	if err := os.WriteFile(filepath.Join(dirA, "hello.txt"), []byte("hello world"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	waitFile(t, filepath.Join(dirB, "hello.txt"), "hello world", 15*time.Second, errA, errB)
 
-	// Delete on A; B should remove.
 	if err := os.Remove(filepath.Join(dirA, "hello.txt")); err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +122,6 @@ func TestTwoNodesPlain(t *testing.T) {
 	<-errB
 }
 
-// TestTwoNodesMtimeOnlySync verifies that a touch (mtime-only) on A propagates to B.
 func TestTwoNodesMtimeOnlySync(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -186,20 +180,17 @@ func TestTwoNodesMtimeOnlySync(t *testing.T) {
 	pathB := filepath.Join(dirB, "meta.txt")
 	waitFile(t, pathB, string(content), 15*time.Second, errA, errB)
 
-	// Record B's mtime after initial sync.
 	fiB, err := os.Stat(pathB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mtimeBefore := fiB.ModTime()
 
-	// touch on A: content unchanged, mtime advanced.
 	newMT := time.Now().Add(2 * time.Hour).Truncate(time.Second)
 	if err := os.Chtimes(pathA, newMT, newMT); err != nil {
 		t.Fatal(err)
 	}
 
-	// Wait until B's mtime matches A's (within filesystem precision).
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		if time.Now().After(deadline) {
@@ -220,7 +211,6 @@ func TestTwoNodesMtimeOnlySync(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		// Exact match, or second-precision match on coarse filesystems.
 		mtimeOK := fiB.ModTime().Equal(newMT) ||
 			(fiB.ModTime().Truncate(time.Second).Equal(newMT.Truncate(time.Second)) &&
 				!fiB.ModTime().Equal(mtimeBefore))
@@ -228,7 +218,6 @@ func TestTwoNodesMtimeOnlySync(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		// Content must still match on every success path.
 		data, err := os.ReadFile(pathB)
 		if err != nil {
 			t.Fatal(err)
@@ -267,8 +256,6 @@ func TestReconcileOfflineDeleteViaIndex(t *testing.T) {
 	}
 }
 
-// TestRunCancelAcceptLoopRace starts a plain daemon, waits until listening,
-// then cancels — repeated to exercise acceptLoop vs listener close (race clean).
 func TestRunCancelAcceptLoopRace(t *testing.T) {
 	for i := range 30 {
 		dir := t.TempDir()
@@ -325,15 +312,11 @@ func TestRunCancelAcceptLoopRace(t *testing.T) {
 	}
 }
 
-// freePort binds 127.0.0.1:0 and returns the chosen port after closing.
 func freePort(t *testing.T) int {
 	t.Helper()
 	return freePorts(t, 1)[0]
 }
 
-// freePorts reserves n distinct UDP ports (held open until all are chosen, then
-// closed) so sequential freePort calls cannot collapse to the same port.
-// Peers use QUIC over UDP.
 func freePorts(t *testing.T, n int) []int {
 	t.Helper()
 	if n <= 0 {
@@ -357,9 +340,6 @@ func freePorts(t *testing.T, n int) []int {
 	return ports
 }
 
-// TestFSWatchSyncOnChange verifies watch + notify+pull deliver a post-start
-// write to a peer when BOTH sides use a very long SyncInterval (and ScanInterval).
-// A notifies after local change; B pulls without waiting for B's sync ticker.
 func TestFSWatchSyncOnChange(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -378,8 +358,6 @@ func TestFSWatchSyncOnChange(t *testing.T) {
 		ready <- struct{}{}
 	}
 
-	// Long intervals on both sides: success under 5s proves watch → reconcile →
-	// notify → peer pull, not peer tickers.
 	cfgA := daemon.Config{
 		Dir:           dirA,
 		StateDir:      stateA,
@@ -443,9 +421,6 @@ func TestFSWatchSyncOnChange(t *testing.T) {
 	<-errB
 }
 
-// TestSyncOnChangeDeliversToPeer asserts that a local write on A reaches B via
-// notify+pull when both SyncIntervals are hours (B never dials on its ticker
-// for catch-up; notify schedules B's pull).
 func TestSyncOnChangeDeliversToPeer(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -458,7 +433,6 @@ func TestSyncOnChangeDeliversToPeer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Barrier: first AfterSyncPeers after OnReady is the initial post-listen pull.
 	initialSyncDone := make(chan struct{})
 	var initialOnce sync.Once
 	ready := make(chan struct{})
@@ -493,8 +467,6 @@ func TestSyncOnChangeDeliversToPeer(t *testing.T) {
 		ScanInterval:  time.Hour,
 		SyncInterval:  time.Hour,
 		WatchDebounce: 50 * time.Millisecond,
-		// Watch enabled so B can also notify; delivery still depends on B pulling
-		// after A's notify when SyncInterval is huge.
 	}
 
 	da, err := daemon.New(cfgA)
@@ -534,7 +506,6 @@ func TestSyncOnChangeDeliversToPeer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dirA, "kick.txt"), []byte("kick"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// B must receive content via A's notify + B's pull (not reverse-pull).
 	waitFile(t, filepath.Join(dirB, "kick.txt"), "kick", 8*time.Second, errA, errB)
 
 	cancel()
@@ -542,8 +513,6 @@ func TestSyncOnChangeDeliversToPeer(t *testing.T) {
 	<-errB
 }
 
-// TestWatchDebounceCoalesces ensures a burst of FS events produces one (or few)
-// reconciles rather than one per event.
 func TestWatchDebounceCoalesces(t *testing.T) {
 	dir := t.TempDir()
 	state := t.TempDir()
@@ -599,7 +568,6 @@ func TestWatchDebounceCoalesces(t *testing.T) {
 	afterReady := reconciles
 	mu.Unlock()
 
-	// Burst of creates while debounce window keeps resetting.
 	for i := range 20 {
 		name := filepath.Join(dir, "f"+strconv.Itoa(i)+".txt")
 		if err := os.WriteFile(name, []byte("x"), 0o644); err != nil {
@@ -607,7 +575,6 @@ func TestWatchDebounceCoalesces(t *testing.T) {
 		}
 	}
 
-	// Wait past debounce + processing; should not approach 20 reconciles.
 	deadline := time.Now().Add(2 * time.Second)
 	var final, finalChanged int
 	for {
@@ -615,9 +582,7 @@ func TestWatchDebounceCoalesces(t *testing.T) {
 		final = reconciles
 		finalChanged = changedN
 		mu.Unlock()
-		// At least one post-ready reconcile with changes should land.
 		if final > afterReady && finalChanged > 0 {
-			// Give a little extra quiet time so a second debounce cannot still be pending.
 			time.Sleep(250 * time.Millisecond)
 			mu.Lock()
 			final = reconciles
@@ -650,7 +615,6 @@ func TestWatchDebounceCoalesces(t *testing.T) {
 	<-errCh
 }
 
-// TestDisableWatchFallsBackToScanInterval ensures timer-only mode still syncs.
 func TestDisableWatchFallsBackToScanInterval(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -708,7 +672,6 @@ func TestDisableWatchFallsBackToScanInterval(t *testing.T) {
 
 	waitFile(t, filepath.Join(dirB, "timer.txt"), "timer", 10*time.Second, errA, errB)
 
-	// Post-start write still propagates via scan + sync intervals.
 	if err := os.WriteFile(filepath.Join(dirA, "timer2.txt"), []byte("two"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -719,8 +682,6 @@ func TestDisableWatchFallsBackToScanInterval(t *testing.T) {
 	<-errB
 }
 
-// TestReconcileNoChangeNoSyncThrash writes nothing after ready and checks that
-// AfterReconcile is not flooded with changed=true (remote/self thrash guard).
 func TestReconcileIdleNoChanged(t *testing.T) {
 	dir := t.TempDir()
 	state := t.TempDir()
@@ -742,7 +703,7 @@ func TestReconcileIdleNoChanged(t *testing.T) {
 		ScanInterval:  50 * time.Millisecond,
 		SyncInterval:  time.Hour,
 		WatchDebounce: 20 * time.Millisecond,
-		DisableWatch:  true, // force periodic reconcile only
+		DisableWatch:  true,
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
@@ -772,7 +733,6 @@ func TestReconcileIdleNoChanged(t *testing.T) {
 		t.Fatal("timeout waiting for ready")
 	}
 
-	// Empty dir: initial reconcile may be changed=false; further scans stay quiet.
 	time.Sleep(300 * time.Millisecond)
 	mu.Lock()
 	n := changedN

@@ -12,11 +12,8 @@ import (
 	"deedles.dev/tailsync/internal/proto"
 )
 
-// defaultHandshakeTimeout bounds Hello exchange on a new connection.
 const defaultHandshakeTimeout = 30 * time.Second
 
-// outboundHandshake opens the first stream, sends Hello, and reads HelloOK or
-// AlreadyConnected. On success returns remote node ID and port.
 func outboundHandshake(ctx context.Context, qconn *quic.Conn, localID string, localPort int, timeout time.Duration) (remoteID string, remotePort int, err error) {
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -25,7 +22,6 @@ func outboundHandshake(ctx context.Context, qconn *quic.Conn, localID string, lo
 	if err != nil {
 		return "", 0, fmt.Errorf("open handshake stream: %w", err)
 	}
-	// Handshake stream is closed after exchange; connection stays up.
 	defer func() {
 		_ = str.Close()
 		str.CancelRead(0)
@@ -60,19 +56,8 @@ func outboundHandshake(ctx context.Context, qconn *quic.Conn, localID string, lo
 	}
 }
 
-// errAlreadyConnected is returned when the peer rejects a redundant connection.
-// Discovery treats it as a soft-fail so we park outbound dials until inbound
-// settles or backoff expires.
 var errAlreadyConnected = fmt.Errorf("already connected")
 
-// inboundHandshake accepts the first stream and processes Hello.
-// Order: decode Hello → decide (roster) → verify (identity) → HelloOK /
-// AlreadyConnected / error. Verify runs before HelloOK so a mismatched claim
-// never receives a successful handshake.
-//
-// decide reports whether to accept the connection (roster TOCTOU is resolved
-// again at Install). verify, if non-nil, validates remoteID against the peer
-// address; on error an error response is written and accepted is false.
 func inboundHandshake(
 	ctx context.Context,
 	qconn *quic.Conn,
@@ -134,7 +119,6 @@ func inboundHandshake(
 	return remoteID, remotePort, true, nil
 }
 
-// dialBackAddr builds host:port for re-dialing a peer from an accepted connection.
 func dialBackAddr(remoteAddr string, advertisedPort, localDefault int) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil || host == "" {

@@ -37,7 +37,6 @@ func TestSharedTransportDialAndAccept(t *testing.T) {
 	}
 	addr := pc.LocalAddr()
 
-	// Dial from a second shared endpoint.
 	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +79,6 @@ func TestSharedTransportDialAndAccept(t *testing.T) {
 		t.Fatal("accept timeout")
 	}
 
-	// Open stream both ways to prove connection is live; PacketConns still owned by endpoints.
 	str, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +104,6 @@ func TestPickBindsByFamily(t *testing.T) {
 }
 
 func TestSessionDoesNotClosePacketConn(t *testing.T) {
-	// Closing a session must leave the endpoint PacketConn usable for another dial.
 	serverTLS := testTLS(t)
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -143,7 +140,6 @@ func TestSessionDoesNotClosePacketConn(t *testing.T) {
 		if err != nil {
 			return
 		}
-		// Accept one stream then close conn only.
 		sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
 		str, err := c.AcceptStream(sctx)
 		scancel()
@@ -166,7 +162,6 @@ func TestSessionDoesNotClosePacketConn(t *testing.T) {
 	_ = sc.Close()
 	_ = conn.CloseWithError(0, "")
 
-	// Dial again on same shared transports.
 	go func() {
 		c, err := ep.Accept(ctx)
 		if err != nil {
@@ -193,7 +188,6 @@ func freeUDPPort(t *testing.T) int {
 }
 
 func TestEndpointPartialBind(t *testing.T) {
-	// One bindable localhost address and one that should fail (TEST-NET-3).
 	port := freeUDPPort(t)
 	good := fmt.Sprintf("127.0.0.1:%d", port)
 	bad := fmt.Sprintf("203.0.113.1:%d", port)
@@ -213,7 +207,6 @@ func TestEndpointPartialBind(t *testing.T) {
 	}
 	pcBad, err := net.ListenPacket("udp", bad)
 	if err == nil {
-		// Rarely bindable; still ok if Add fails or succeeds.
 		_ = ep.AddPacketConn(pcBad)
 	}
 	addrs := ep.LocalAddrs()
@@ -223,7 +216,6 @@ func TestEndpointPartialBind(t *testing.T) {
 }
 
 func TestDialTimeoutViaEndpoint(t *testing.T) {
-	// Short timeout against a documentation-only address that should not accept.
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -248,8 +240,6 @@ func TestDialTimeoutViaEndpoint(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("dial took %v; expected fail within ~timeout", elapsed)
 	}
-	// Some platforms fail immediately (EINVAL); others time out. Both are fine
-	// as long as dial does not hang. Soft-fail classification is covered separately.
 }
 
 func TestDialClosedPortFailsQuickly(t *testing.T) {

@@ -8,9 +8,6 @@ import (
 	"deedles.dev/tailsync/internal/index"
 )
 
-// TestRootConfinesSymlinkEscape verifies that a symlink under the sync tree
-// pointing outside cannot be used to read or write outside via Root I/O
-// (defense-in-depth beyond index.CleanRel string checks).
 func TestRootConfinesSymlinkEscape(t *testing.T) {
 	base := t.TempDir()
 	syncDir := filepath.Join(base, "sync")
@@ -25,7 +22,6 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 	if err := os.WriteFile(secretPath, []byte("top-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Symlink inside sync tree → outside secret.
 	link := filepath.Join(syncDir, "escape")
 	if err := os.Symlink(secretPath, link); err != nil {
 		t.Fatal(err)
@@ -37,7 +33,6 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = root.Close() })
 
-	// Read through the escaping symlink must fail (Root refuses out-of-tree targets).
 	if _, err := root.ReadFile("escape"); err == nil {
 		t.Fatal("root.ReadFile through outside symlink should fail")
 	}
@@ -48,8 +43,6 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 		t.Fatal("root.Stat through outside symlink should fail")
 	}
 
-	// Write via atomicfile must not replace the outside target through the link.
-	// On Linux, Root Rename replaces the symlink with a regular file in-tree.
 	err = index.WriteFile(root, "escape", []byte("pwned"), 0o644)
 	data, readErr := os.ReadFile(secretPath)
 	if readErr != nil {
@@ -61,7 +54,6 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 	if err != nil {
 		t.Logf("WriteFileRoot on symlink path: %v", err)
 	} else {
-		// Success path: symlink must be replaced by a regular file with new content.
 		fi, lerr := os.Lstat(link)
 		if lerr != nil {
 			t.Fatal(lerr)
@@ -83,8 +75,6 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 
 }
 
-// TestRootConfinesDirSymlinkEscape covers an intermediate directory symlink
-// (subdir → outside) used as a path prefix for Open / WriteFileRoot.
 func TestRootConfinesDirSymlinkEscape(t *testing.T) {
 	base := t.TempDir()
 	syncDir := filepath.Join(base, "sync")
@@ -118,7 +108,6 @@ func TestRootConfinesDirSymlinkEscape(t *testing.T) {
 	if err := index.WriteFile(root, "subdir/x", []byte("pwned"), 0o644); err == nil {
 		t.Fatal("WriteFileRoot via dir symlink should fail")
 	}
-	// Outside tree must be unchanged (no new file, marker intact).
 	if _, err := os.Stat(filepath.Join(outside, "x")); !os.IsNotExist(err) {
 		t.Fatalf("outside/x should not exist, err=%v", err)
 	}
@@ -156,7 +145,6 @@ func TestWriteFileRootCreatesNested(t *testing.T) {
 	if perm := fi.Mode().Perm(); perm != 0o640 {
 		t.Fatalf("mode=%o want 640", perm)
 	}
-	// Temp files must not remain under the tree.
 	ents, err := os.ReadDir(filepath.Join(dir, "a", "b"))
 	if err != nil {
 		t.Fatal(err)

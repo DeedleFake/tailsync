@@ -9,7 +9,7 @@ import (
 )
 
 func TestIdenticalFileEmptyDeltaCopies(t *testing.T) {
-	data := bytes.Repeat([]byte("abcdefghij"), 500) // 5000 bytes
+	data := bytes.Repeat([]byte("abcdefghij"), 500)
 	sig := delta.Sign(data, 64)
 	d := delta.Encode(data, sig)
 	out, err := delta.Apply(data, d)
@@ -19,7 +19,6 @@ func TestIdenticalFileEmptyDeltaCopies(t *testing.T) {
 	if !bytes.Equal(out, data) {
 		t.Fatal("reconstructed file mismatch")
 	}
-	// Should be mostly OpCopy.
 	var copies, lits int
 	for _, op := range d.Ops {
 		switch op.Kind {
@@ -40,7 +39,6 @@ func TestPartialChange(t *testing.T) {
 	basis = append(basis, bytes.Repeat([]byte("B"), 4096)...)
 	basis = append(basis, bytes.Repeat([]byte("C"), 4096)...)
 
-	// Change middle block region.
 	target := make([]byte, len(basis))
 	copy(target, basis)
 	copy(target[4096:8192], bytes.Repeat([]byte("X"), 4096))
@@ -55,7 +53,6 @@ func TestPartialChange(t *testing.T) {
 		t.Fatal("reconstruct mismatch after partial change")
 	}
 
-	// Delta binary should be smaller than full target for this case.
 	raw := delta.MarshalDelta(d)
 	if len(raw) >= len(target) {
 		t.Logf("warning: delta size %d >= target %d (still correct)", len(raw), len(target))
@@ -83,7 +80,6 @@ func TestMarshalRoundTrip(t *testing.T) {
 	}
 	target := make([]byte, len(basis))
 	copy(target, basis)
-	// Mutate a slice.
 	for i := 100; i < 500; i++ {
 		target[i] ^= 0xff
 	}
@@ -128,7 +124,6 @@ func TestAppendOnly(t *testing.T) {
 }
 
 func TestWeakRollConsistency(t *testing.T) {
-	// Encode/Apply is the public API; rolling is internal. Spot-check via many sizes.
 	for _, bs := range []int{16, 64, 512, 4096} {
 		basis := bytes.Repeat([]byte{1, 2, 3, 4, 5}, 2000)
 		target := append([]byte{9, 9, 9}, basis...)
@@ -145,11 +140,10 @@ func TestWeakRollConsistency(t *testing.T) {
 }
 
 func TestUnmarshalDeltaHugeNOps(t *testing.T) {
-	// magic + blockSize + outputSize + nOps=0xFFFFFFFF with no op bodies.
 	buf := []byte{'T', 'S', 'D', '1'}
-	buf = append(buf, 0, 0, 0, 0)             // blockSize
-	buf = append(buf, 0, 0, 0, 0, 0, 0, 0, 0) // outputSize
-	buf = append(buf, 0xff, 0xff, 0xff, 0xff) // nOps
+	buf = append(buf, 0, 0, 0, 0)
+	buf = append(buf, 0, 0, 0, 0, 0, 0, 0, 0)
+	buf = append(buf, 0xff, 0xff, 0xff, 0xff)
 	_, err := delta.UnmarshalDelta(buf)
 	if err == nil {
 		t.Fatal("expected error for huge nOps")
@@ -157,7 +151,6 @@ func TestUnmarshalDeltaHugeNOps(t *testing.T) {
 }
 
 func TestUnmarshalSignatureHugeNBlocks(t *testing.T) {
-	// blockSize u32 LE = 64, nBlocks = 0xFFFFFFFF
 	buf := []byte{'T', 'S', 'S', '1', 64, 0, 0, 0}
 	buf = append(buf, 0xff, 0xff, 0xff, 0xff)
 	_, err := delta.UnmarshalSignature(buf)
@@ -167,11 +160,10 @@ func TestUnmarshalSignatureHugeNBlocks(t *testing.T) {
 }
 
 func TestUnmarshalDeltaHugeOutputSize(t *testing.T) {
-	// magic + blockSize=64 + outputSize=max uint64 + nOps=0
 	buf := []byte{'T', 'S', 'D', '1'}
 	buf = append(buf, 64, 0, 0, 0)
 	buf = append(buf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
-	buf = append(buf, 0, 0, 0, 0) // nOps = 0
+	buf = append(buf, 0, 0, 0, 0)
 	_, err := delta.UnmarshalDelta(buf)
 	if err == nil {
 		t.Fatal("expected error for huge OutputSize")

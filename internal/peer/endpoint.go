@@ -12,13 +12,8 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// DefaultMaxIncomingStreams allows concurrent op streams (notify, pull, heartbeat).
-// Inbound heavy serve work is also capped by the daemon serveSem.
 const DefaultMaxIncomingStreams = 32
 
-// Endpoint owns one or more shared UDP PacketConns, each wrapped in a
-// quic-go Transport so Listen and Dial share the same socket. Sessions must
-// never close the PacketConn; only Endpoint.Close does.
 type Endpoint struct {
 	serverTLS *tls.Config
 	clientTLS *tls.Config
@@ -38,7 +33,7 @@ type bind struct {
 	pc        net.PacketConn
 	transport *quic.Transport
 	listener  *quic.Listener
-	localIP   net.IP // may be nil if unspecified
+	localIP   net.IP
 }
 
 type acceptResult struct {
@@ -46,7 +41,6 @@ type acceptResult struct {
 	err  error
 }
 
-// NewEndpoint builds an endpoint. serverTLS must include certificates.
 func NewEndpoint(serverTLS *tls.Config) (*Endpoint, error) {
 	if serverTLS == nil {
 		return nil, fmt.Errorf("nil server tls config")
@@ -66,8 +60,6 @@ func NewEndpoint(serverTLS *tls.Config) (*Endpoint, error) {
 	}, nil
 }
 
-// AddPacketConn registers pc for shared listen+dial and starts accepting QUIC
-// connections. The endpoint owns pc and closes it on Close.
 func (e *Endpoint) AddPacketConn(pc net.PacketConn) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -111,7 +103,6 @@ func (e *Endpoint) acceptLoop(b bind) {
 			if e.ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			// Permanent listener failure: report it and stop this loop only.
 			select {
 			case e.acceptCh <- acceptResult{err: err}:
 			case <-e.ctx.Done():
@@ -127,7 +118,6 @@ func (e *Endpoint) acceptLoop(b bind) {
 	}
 }
 
-// Accept returns the next inbound QUIC connection.
 func (e *Endpoint) Accept(ctx context.Context) (*quic.Conn, error) {
 	select {
 	case <-ctx.Done():
@@ -146,8 +136,6 @@ func (e *Endpoint) Accept(ctx context.Context) (*quic.Conn, error) {
 	}
 }
 
-// Dial opens a QUIC connection to raddr using a family-matched shared
-// transport. The returned connection does not own the PacketConn.
 func (e *Endpoint) Dial(ctx context.Context, raddr net.Addr) (*quic.Conn, error) {
 	e.mu.Lock()
 	if e.closed {
@@ -177,7 +165,6 @@ func pickBindsByFamily(binds []bind, remote net.IP) []bind {
 	remote4 := remote.To4() != nil
 	var same, other []bind
 	for _, b := range binds {
-		// Unspecified / dual-stack binds are tried after family-matched ones.
 		if b.localIP != nil && !b.localIP.IsUnspecified() && (b.localIP.To4() != nil) == remote4 {
 			same = append(same, b)
 		} else {
@@ -192,7 +179,6 @@ func resolveUDPAddr(addr string) (*net.UDPAddr, error) {
 	if err != nil {
 		return nil, fmt.Errorf("split addr %s: %w", addr, err)
 	}
-	// Prefer literal parse (no DNS) for Tailscale IPs and localhost tests.
 	if ip := net.ParseIP(host); ip != nil {
 		p, err := net.LookupPort("udp", port)
 		if err != nil {
@@ -203,7 +189,6 @@ func resolveUDPAddr(addr string) (*net.UDPAddr, error) {
 	return net.ResolveUDPAddr("udp", addr)
 }
 
-// LocalAddrs returns bound listen addresses.
 func (e *Endpoint) LocalAddrs() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -214,7 +199,6 @@ func (e *Endpoint) LocalAddrs() []string {
 	return out
 }
 
-// Close stops accepting, closes transports and owned PacketConns.
 func (e *Endpoint) Close() error {
 	e.mu.Lock()
 	if e.closed {

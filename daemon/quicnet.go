@@ -12,8 +12,6 @@ import (
 	"tailscale.com/tsnet"
 )
 
-// peerIPFromStatus resolves a peer host name (MagicDNS or HostName) to a
-// Tailscale IP using LocalAPI status. IP literals are not handled here.
 func peerIPFromStatus(st *ipnstate.Status, host string) (netip.Addr, bool) {
 	if st == nil {
 		return netip.Addr{}, false
@@ -31,7 +29,6 @@ func peerIPFromStatus(st *ipnstate.Status, host string) (netip.Addr, bool) {
 		if dns == want || hn == want {
 			return true
 		}
-		// Short name matches MagicDNS prefix (e.g. "peer" vs "peer.tailnet.ts.net").
 		if dns != "" && (strings.HasPrefix(dns, want+".") || strings.HasPrefix(want, dns+".")) {
 			return true
 		}
@@ -48,9 +45,6 @@ func peerIPFromStatus(st *ipnstate.Status, host string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// resolveTSNetUDPAddr resolves host:port for tsnet QUIC dials.
-// IP literals use the system parse path; hostnames use tsnet LocalAPI status
-// (MagicDNS / HostName), not system DNS.
 func resolveTSNetUDPAddr(ctx context.Context, s *tsnet.Server, addr string) (*net.UDPAddr, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
