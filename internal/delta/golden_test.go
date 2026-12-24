@@ -44,22 +44,10 @@ func TestEncodingGolden(t *testing.T) {
 		for _, n := range []int{0, 1, bs - 1, bs, bs + 1, 5*bs + 3, 2000} {
 			basis := random(max(n, 0))
 			target := mutate(basis, 1+c)
-			sig, err := delta.SignBytes(basis, bs)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sigRaw, err := delta.MarshalSignature(sig)
-			if err != nil {
-				t.Fatal(err)
-			}
-			d, err := delta.EncodeBytes(target, sig)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := delta.MarshalDelta(d)
-			if err != nil {
-				t.Fatal(err)
-			}
+			sig := delta.Sign(basis, bs)
+			sigRaw := delta.MarshalSignature(sig)
+			d := delta.Encode(target, sig)
+			raw := delta.MarshalDelta(d)
 			out, err := delta.Apply(basis, d)
 			if err != nil || !bytes.Equal(out, target) {
 				t.Fatalf("bs=%d n=%d: apply mismatch: %v", bs, n, err)
@@ -67,14 +55,8 @@ func TestEncodingGolden(t *testing.T) {
 			fmt.Fprintf(&got, "bs=%d n=%d sig=%x delta=%x\n", bs, n, sha256.Sum256(sigRaw), sha256.Sum256(raw))
 		}
 	}
-	nobasis, err := delta.EncodeBytes([]byte("whole file"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := delta.MarshalDelta(nobasis)
-	if err != nil {
-		t.Fatal(err)
-	}
+	nobasis := delta.Encode([]byte("whole file"), nil)
+	raw := delta.MarshalDelta(nobasis)
 	fmt.Fprintf(&got, "nobasis %x\n", raw)
 
 	const path = "testdata/encoding.golden"

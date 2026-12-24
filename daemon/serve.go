@@ -222,15 +222,7 @@ func (d *Daemon) serveDelta(ctx context.Context, conn net.Conn, rel string, want
 			return err
 		}
 	}
-	del, err := delta.EncodeBytes(data, sig)
-	if err != nil {
-		return err
-	}
-	raw, err := delta.MarshalDelta(del)
-	if err != nil {
-		return err
-	}
-	return proto.Encode(conn, proto.NewDelta(rel, e, raw))
+	return proto.Encode(conn, proto.NewDelta(rel, e, delta.MarshalDelta(delta.Encode(data, sig))))
 }
 
 func validateBlockSize(bs int) error {

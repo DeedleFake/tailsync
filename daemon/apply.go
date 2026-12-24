@@ -650,14 +650,7 @@ func (d *Daemon) pullDelta(ctx context.Context, sess *peer.Session, remote index
 		return nil, peerLogical(err.Error())
 	}
 	_ = fi
-	sig, err := delta.SignBytes(basis, d.cfg.BlockSize)
-	if err != nil {
-		return nil, peerLogical(err.Error())
-	}
-	sigRaw, err := delta.MarshalSignature(sig)
-	if err != nil {
-		return nil, peerLogical(err.Error())
-	}
+	sigRaw := delta.MarshalSignature(delta.Sign(basis, d.cfg.BlockSize))
 
 	if err := d.acquirePullSlot(ctx); err != nil {
 		return nil, err
