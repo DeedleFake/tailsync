@@ -68,7 +68,7 @@ func authURLToObserve(st *ipnstate.Status) string {
 }
 
 func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker *authURLTracker) {
-	lc, err := waitLocalClient(ctx, s)
+	lc, err := s.LocalClient()
 	if err != nil {
 		return
 	}
@@ -94,24 +94,6 @@ func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker
 		case <-wake:
 			wake = nil
 		case <-ticker.C:
-		}
-	}
-}
-
-func waitLocalClient(ctx context.Context, s *tsnet.Server) (*local.Client, error) {
-	if lc, err := s.LocalClient(); err == nil {
-		return lc, nil
-	}
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-			if lc, err := s.LocalClient(); err == nil {
-				return lc, nil
-			}
 		}
 	}
 }
