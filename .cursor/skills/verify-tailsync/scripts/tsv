@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# tsv: launch, drive, and tear down a two-node tailsync mesh in -plain mode.
+# Run from anywhere inside the tailsync checkout. See ../SKILL.md.
+set -euo pipefail
+
+SCRATCH_ROOT=${TSV_SCRATCH_ROOT:-${TMPDIR:-/tmp}/tailsync-verify}
+EVIDENCE_ROOT=${TSV_EVIDENCE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/tailsync-verify}
+NODES=(a b)
+
+die() { echo "tsv: $*" >&2; exit 1; }
+
+usage() {
+	cat >&2 <<'EOF'
+usage:
+  tsv launch   <run>                          build binary, start nodes a and b, wait for the mesh
+  tsv doctor   <run>                          read-only health check (exit 0 = safe to drive)
+  tsv env      <run>                          print TSV_* paths as shell assignments
+  tsv do       <run> <label> <a|b|none> <cmd> run <cmd> in that node's sync dir; log it as evidence
+  tsv wait     <run> <label> <a|b> <path> <sha256|=TEXT|absent> [timeout_s]
+                                              wait until <path> on that node has the hash, holds
+                                              exactly TEXT (no trailing newline added), or is gone
+  tsv stop     <run> <a|b>                    SIGTERM one node (graceful; saves its index)
+  tsv start    <run> <a|b>                    restart a stopped node on its old port; wait for the peer
+  tsv snapshot <run> <label>                  copy logs, trees, hashes, and index.json into evidence
+  tsv cleanup  <run>                          stop our nodes, delete scratch; keep evidence
+EOF
+	exit 2
+}
+
+[[ $# -ge 2 ]] || usage
+cmd=$1 run=$2
+shift 2
+[[ $run =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "run id must match [a-z0-9-]+: $run"
+
+SCRATCH=$SCRATCH_ROOT/$run
+EVIDENCE=$EVIDENCE_ROOT/$run
+BIN=$SCRATCH/bin/tailsync
+
+node_ok() { [[ $1 == a || $1 == b ]] || die "node must be a or b: $1"; }
+other() { [[ $1 == a ]] && echo b || echo a; }
+port_of() { cat "$SCRATCH/$1/port"; }
+pid_of() { cat "$SCRATCH/$1/pid" 2>/dev/null || true; }
+label_ok() { [[ $1 =~ ^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)?$ ]] || die "label must be <feature> or <feature>/<sub-feature> ([a-z0-9._-]): $1"; }
+
+# ours <pid>: true when pid is alive and runs this run's binary.
+ours() {
+	local pid=$1 exe
+	[[ -n $pid ]] || return 1
+	exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+	[[ ${exe% (deleted)} == "$BIN" ]]
+}
+
+free_udp_port() {
+	python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+# owns_udp_port <pid> <port>: true when the pid holds a UDP socket bound to port.
+owns_udp_port() {
+	python3 - "$1" "$2" <<'EOF'
+import os, sys
+pid, port = sys.argv[1], int(sys.argv[2])
+inodes = set()
+for f in ("/proc/net/udp", "/proc/net/udp6"):
+    try:
+        rows = open(f).read().splitlines()[1:]
+    except FileNotFoundError:
+        continue
+    for row in rows:
+        p = row.split()
+        if int(p[1].rsplit(":", 1)[1], 16) == port:
+            inodes.add(p[9])
+socks = set()
+for fd in os.listdir(f"/proc/{pid}/fd"):
+    try:
+        t = os.readlink(f"/proc/{pid}/fd/{fd}")
+    except OSError:
+        continue
+    if t.startswith("socket:["):
+        socks.add(t[8:-1])
+sys.exit(0 if inodes & socks else 1)
+EOF
+}
+
+# wait_log <node> <offset> <pattern> <timeout_s>: wait for pattern in log bytes after offset.
+wait_log() {
+	local log=$SCRATCH/$1/log offset=$2 pat=$3 deadline=$((SECONDS + $4))
+	until grep -q -- "$pat" < <(tail -c +"$((offset + 1))" "$log" 2>/dev/null); do
+		ours "$(pid_of "$1")" || die "node $1 exited before '$pat'; see $log"
+		((SECONDS < deadline)) || die "node $1: timed out waiting for '$pat'; see $log"
+		sleep 0.2
+	done
+}
+
+start_node() {
+	local n=$1 peer
+	peer=$(other "$n")
+	ours "$(pid_of "$n")" && die "node $n already running (pid $(pid_of "$n"))"
+	TAILSYNC_TESTING=1 setsid "$BIN" -plain -v \
+		-dir "$SCRATCH/$n/sync" -state "$SCRATCH/$n/state" \
+		-hostname "$n" -port "$(port_of "$n")" -peers "127.0.0.1:$(port_of "$peer")" \
+		</dev/null >>"$SCRATCH/$n/log" 2>&1 &
+	echo $! >"$SCRATCH/$n/pid"
+}
+
+stop_node() {
+	local n=$1 pid before
+	pid=$(pid_of "$n")
+	ours "$pid" || return 0
+	before=$(grep -c 'msg="shutting down"' "$SCRATCH/$n/log" || true)
+	kill -TERM "$pid"
+	for _ in $(seq 50); do ours "$pid" || break; sleep 0.2; done
+	if ours "$pid"; then
+		echo "tsv: node $n ignored SIGTERM; sending SIGKILL" >&2
+		kill -KILL "$pid"
+	fi
+	(($(grep -c 'msg="shutting down"' "$SCRATCH/$n/log" || true) > before)) ||
+		echo "tsv: node $n exited without logging 'shutting down'" >&2
+}
+
+log_size() { stat -c %s "$SCRATCH/$1/log"; }
+
+# connected <node>: the node's latest peer session event is a connect.
+connected() {
+	[[ $(grep -E 'msg="peer (connected|disconnected)"' "$SCRATCH/$1/log" | tail -n 1) == *'msg="peer connected"'* ]]
+}
+
+transcript() { mkdir -p "$EVIDENCE/$1"; echo "$EVIDENCE/$1/transcript.txt"; }
+
+cmd_launch() {
+	[[ -e $SCRATCH ]] && die "scratch $SCRATCH exists; run 'tsv cleanup $run' or pick a new run id"
+	local repo
+	repo=$(git rev-parse --show-toplevel 2>/dev/null) || die "run inside the tailsync checkout"
+	[[ -f $repo/cmd/tailsync/main.go ]] || die "$repo is not the tailsync checkout"
+	mkdir -p "$SCRATCH/bin" "$EVIDENCE"
+	(cd "$repo" && go build -o "$BIN" ./cmd/tailsync)
+	{
+		echo "repo=$repo"
+		echo "rev=$(git -C "$repo" rev-parse HEAD)"
+		echo "dirty=$(git -C "$repo" status --porcelain -- ':!.cursor' | wc -l)"
+		echo "bin_sha256=$(sha256sum "$BIN" | cut -d' ' -f1)"
+		echo "launched=$(date -u +%FT%TZ)"
+	} >"$SCRATCH/meta"
+	local pa pb
+	pa=$(free_udp_port)
+	pb=$(free_udp_port)
+	while [[ $pb == "$pa" ]]; do pb=$(free_udp_port); done
+	for n in "${NODES[@]}"; do
+		mkdir -p "$SCRATCH/$n/sync" "$SCRATCH/$n/state"
+		: >"$SCRATCH/$n/log"
+	done
+	echo "$pa" >"$SCRATCH/a/port"
+	echo "$pb" >"$SCRATCH/b/port"
+	for n in "${NODES[@]}"; do start_node "$n"; done
+	for n in "${NODES[@]}"; do
+		wait_log "$n" 0 'msg="tailsync started"' 30
+		wait_log "$n" 0 'msg="peer connected"' 30
+	done
+	cp "$SCRATCH/meta" "$EVIDENCE/meta"
+	echo "tsv: ready. run=$run a=127.0.0.1:$pa b=127.0.0.1:$pb"
+	echo "tsv: evidence -> $EVIDENCE"
+}
+
+cmd_doctor() {
+	local fail=0 n pid port
+	[[ -f $SCRATCH/meta ]] || die "no run '$run' at $SCRATCH (launch first)"
+	check() { if "${@:2}"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+	check "binary present: $BIN" test -x "$BIN"
+	check "binary unchanged since launch" \
+		bash -c "[[ \$(sha256sum '$BIN' | cut -d' ' -f1) == \$(sed -n 's/^bin_sha256=//p' '$SCRATCH/meta') ]]"
+	local rev now
+	rev=$(sed -n 's/^rev=//p' "$SCRATCH/meta")
+	now=$(git -C "$(sed -n 's/^repo=//p' "$SCRATCH/meta")" rev-parse HEAD)
+	check "binary built from current HEAD ($rev, dirty files at launch: $(sed -n 's/^dirty=//p' "$SCRATCH/meta"))" test "$rev" == "$now"
+	for n in "${NODES[@]}"; do
+		pid=$(pid_of "$n") port=$(port_of "$n")
+		check "node $n: pid ${pid:-none} alive and runs our binary" ours "$pid"
+		if ours "$pid"; then
+			check "node $n: pid $pid owns udp 127.0.0.1:$port" owns_udp_port "$pid" "$port"
+		fi
+		check "node $n: log shows plain-mode listen" grep -q 'msg="listening (plain QUIC)"' "$SCRATCH/$n/log"
+		check "node $n: peer session up" connected "$n"
+	done
+	return $fail
+}
+
+cmd_env() {
+	[[ -f $SCRATCH/meta ]] || die "no run '$run' at $SCRATCH"
+	cat <<EOF
+TSV_RUN=$run
+TSV_SCRATCH=$SCRATCH
+TSV_EVIDENCE=$EVIDENCE
+TSV_BIN=$BIN
+TSV_A=$SCRATCH/a/sync
+TSV_B=$SCRATCH/b/sync
+TSV_A_STATE=$SCRATCH/a/state
+TSV_B_STATE=$SCRATCH/b/state
+TSV_A_LOG=$SCRATCH/a/log
+TSV_B_LOG=$SCRATCH/b/log
+TSV_A_PORT=$(port_of a)
+TSV_B_PORT=$(port_of b)
+EOF
+}
+
+cmd_do() {
+	[[ $# -ge 3 ]] || usage
+	local label=$1 n=$2 cwd out err rc t
+	shift 2
+	label_ok "$label"
+	case $n in
+	a | b) cwd=$SCRATCH/$n/sync ;;
+	none) cwd=$SCRATCH ;;
+	*) die "node must be a, b, or none: $n" ;;
+	esac
+	t=$(transcript "$label")
+	out=$(mktemp) err=$(mktemp)
+	set +e
+	(cd "$cwd" && set -a && eval "$(cmd_env)" && set +a && bash -c "$*") >"$out" 2>"$err"
+	rc=$?
+	set -e
+	{
+		echo "## $(date -u +%FT%T.%3NZ) node=$n"
+		echo "\$ $*"
+		echo "--- stdout"
+		cat "$out"
+		echo "--- stderr"
+		cat "$err"
+		echo "--- exit=$rc"
+		echo
+	} | tee -a "$t"
+	rm -f "$out" "$err"
+	return $rc
+}
+
+cmd_wait() {
+	[[ $# -ge 4 ]] || usage
+	local label=$1 n=$2 path=$3 want=$4 timeout=${5:-30} f got start=$SECONDS
+	label_ok "$label"
+	node_ok "$n"
+	f=$SCRATCH/$n/sync/$path
+	[[ $want == =* ]] && want=$(printf '%s' "${want#=}" | sha256sum | cut -d' ' -f1)
+	while :; do
+		if [[ -f $f ]]; then got=$(sha256sum "$f" | cut -d' ' -f1); else got=absent; fi
+		[[ $got == "$want" ]] && break
+		if ((SECONDS - start >= timeout)); then
+			echo "## $(date -u +%FT%T.%3NZ) WAIT FAIL node=$n path=$path want=$want got=$got after ${timeout}s" | tee -a "$(transcript "$label")"
+			return 1
+		fi
+		sleep 0.2
+	done
+	echo "## $(date -u +%FT%T.%3NZ) WAIT OK node=$n path=$path state=$want after $((SECONDS - start))s" | tee -a "$(transcript "$label")"
+}
+
+cmd_stop() {
+	[[ $# -eq 1 ]] || usage
+	node_ok "$1"
+	stop_node "$1"
+	echo "tsv: node $1 stopped"
+}
+
+cmd_start() {
+	[[ $# -eq 1 ]] || usage
+	local n=$1 off
+	node_ok "$n"
+	[[ -f $SCRATCH/meta ]] || die "no run '$run' at $SCRATCH"
+	off=$(log_size "$n")
+	start_node "$n"
+	wait_log "$n" "$off" 'msg="tailsync started"' 30
+	wait_log "$n" "$off" 'msg="peer connected"' 30
+	echo "tsv: node $n running on 127.0.0.1:$(port_of "$n")"
+}
+
+cmd_snapshot() {
+	[[ $# -eq 1 ]] || usage
+	local label=$1 dst n
+	label_ok "$label"
+	dst=$EVIDENCE/$label
+	mkdir -p "$dst"
+	for n in "${NODES[@]}"; do
+		cp "$SCRATCH/$n/log" "$dst/$n.log"
+		[[ -f $SCRATCH/$n/state/index.json ]] && cp "$SCRATCH/$n/state/index.json" "$dst/$n.index.json"
+		(cd "$SCRATCH/$n/sync" && find . -mindepth 1 -printf '%P\t%y\tmode=%m\tsize=%s\tmtime=%T@\n' | sort) >"$dst/$n.tree.tsv"
+		(cd "$SCRATCH/$n/sync" && find . -type f -print0 | sort -z | xargs -0r sha256sum) >"$dst/$n.sha256"
+	done
+	cmd_doctor >"$dst/doctor.txt" 2>&1 || true
+	cp "$SCRATCH/meta" "$dst/meta"
+	echo "tsv: snapshot -> $dst"
+}
+
+cmd_cleanup() {
+	local n pid left=0
+	if [[ -d $SCRATCH ]]; then
+		for n in "${NODES[@]}"; do [[ -d $SCRATCH/$n ]] && stop_node "$n"; done
+		for p in /proc/[0-9]*; do
+			if [[ $(readlink "$p/exe" 2>/dev/null) == "$BIN"* ]]; then
+				pid=${p#/proc/}
+				echo "tsv: stray pid $pid still runs $BIN" >&2
+				left=1
+			fi
+		done
+		((left == 0)) || die "stray processes remain; scratch kept at $SCRATCH"
+		rm -rf "$SCRATCH"
+	fi
+	rmdir "$SCRATCH_ROOT" 2>/dev/null || true
+	echo "tsv: scratch removed: $SCRATCH"
+	if [[ -d $EVIDENCE ]]; then
+		echo "tsv: evidence kept: $EVIDENCE"
+	else
+		echo "tsv: no evidence at $EVIDENCE"
+	fi
+}
+
+case $cmd in
+launch | doctor | env | do | wait | stop | start | snapshot | cleanup) "cmd_$cmd" "$@" ;;
+*) usage ;;
+esac
