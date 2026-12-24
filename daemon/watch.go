@@ -14,8 +14,6 @@ import (
 	"deedles.dev/tailsync/internal/index"
 )
 
-// watchIgnore reports whether an absolute path under the sync root should be
-// ignored by the filesystem watcher (reserved state dirs and non-local paths).
 func watchIgnore(root, name string) bool {
 	if name == "" {
 		return true
@@ -38,16 +36,9 @@ func watchIgnore(root, name string) bool {
 	return false
 }
 
-// addWatchTree recursively adds watches for dir and its subdirectories,
-// skipping reserved components. dir must be absolute and under the sync root.
-//
-// Adding the walk root (dir itself) is required; failure there returns an
-// error so callers can fall back to timer-only scan. Nested directory Add
-// failures are best-effort (counted but not fatal).
 func addWatchTree(w *fsnotify.Watcher, root, dir string) (added int, err error) {
 	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			// Unreadable subtree: skip rather than abort watching entirely.
 			if d != nil && d.IsDir() {
 				return fs.SkipDir
 			}
@@ -60,7 +51,6 @@ func addWatchTree(w *fsnotify.Watcher, root, dir string) (added int, err error) 
 			return fs.SkipDir
 		}
 		if addErr := w.Add(path); addErr != nil {
-			// Root of this tree must succeed; nested dirs are best-effort.
 			if path == dir {
 				return fmt.Errorf("watch %s: %w", path, addErr)
 			}
@@ -78,12 +68,6 @@ func addWatchTree(w *fsnotify.Watcher, root, dir string) (added int, err error) 
 	return added, nil
 }
 
-// startFSWatch begins recursive filesystem watching of cfg.Dir. Events are
-// debounced and delivered via requestReconcile. On unsupported platforms or
-// setup failure, logs a warning and returns a no-op stop (timer-only scan).
-//
-// stop cancels the watch loop (even if parent ctx is still live) and waits
-// for the goroutine to Close the watcher — safe on accept-failure Run exits.
 func (d *Daemon) startFSWatch(ctx context.Context, requestReconcile func()) (stop func()) {
 	noop := func() {}
 	if d.cfg.DisableWatch {
@@ -103,15 +87,10 @@ func (d *Daemon) startFSWatch(ctx context.Context, requestReconcile func()) (sto
 		return noop
 	}
 
-	// Independent of parent ctx so stop() unblocks when Run exits on accept
-	// failure without cancelling the caller's context.
 	watchCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
-		// Close the watcher only from this goroutine after the loop exits so
-		// Events/Errors handlers never observe a use-after-close.
 		defer close(done)
-		defer func() { _ = w.Close() }()
 		d.watchLoop(watchCtx, w, requestReconcile)
 	}()
 
@@ -123,6 +102,8 @@ func (d *Daemon) startFSWatch(ctx context.Context, requestReconcile func()) (sto
 }
 
 func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher, requestReconcile func()) {
+	defer func() { _ = w.Close() }()
+
 	// Timers since Go 1.23 never deliver a stale value after Stop or Reset.
 	debounce := time.NewTimer(time.Hour)
 	debounce.Stop()
@@ -139,13 +120,11 @@ func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher, requestReco
 			if watchIgnore(d.cfg.Dir, ev.Name) {
 				continue
 			}
-			// Track new directories so nested creates are observed.
 			if ev.Has(fsnotify.Create) {
 				if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
 					_, _ = addWatchTree(w, d.cfg.Dir, ev.Name)
 				}
 			}
-			// Drop watches for removed/renamed paths when possible.
 			if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
 				_ = w.Remove(ev.Name)
 			}

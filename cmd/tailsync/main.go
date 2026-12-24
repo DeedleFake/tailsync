@@ -1,4 +1,3 @@
-// Command tailsync synchronizes a directory across Tailscale machines.
 package main
 
 import (

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,17 +12,12 @@ import (
 	"deedles.dev/tailsync/internal/proto"
 )
 
-// contentKey identifies a path version for notify dedupe (storm prevention).
-// Keyed by path + hash + deleted + updated_at unix nano so the same logical
-// content is not re-notified in a loop.
-//
-// Invariant: any meta-only change that should re-notify (mode/mtime adopt)
-// must bump UpdatedAt so the key differs. scan stamps and peer LWW already do;
-// callers that forge entries must advance UpdatedAt when meta changes.
 type contentKey struct {
 	path      string
 	hash      string
 	deleted   bool
+	mode      os.FileMode
+	modTime   int64
 	updatedAt int64
 }
 
@@ -30,19 +26,12 @@ func contentKeyFrom(e index.Entry) contentKey {
 		path:      e.Path,
 		hash:      e.Hash,
 		deleted:   e.Deleted,
+		mode:      e.Mode,
+		modTime:   e.ModTime.UnixNano(),
 		updatedAt: e.UpdatedAt.UnixNano(),
 	}
 }
 
-// notifyTracker records content keys we successfully advertised so infect-and-die
-// and local re-notify do not storm. Keys are claimed in-flight when a fan-out is
-// scheduled and marked only after at least one successful notify (or released if
-// every dial fails), so peers that appear later can still get a prompt re-notify.
-//
-// Confirmation semantics: the first successful notify for a claimed batch marks
-// the entire claim set as seen — not a full fan-out to every candidate. Peers
-// that miss this notify still converge via SyncInterval pull (correctness
-// backstop). Empty mesh / all soft-fails release claims for a later retry.
 type notifyTracker struct {
 	mu       sync.Mutex
 	seen     map[contentKey]time.Time
@@ -58,23 +47,25 @@ func newNotifyTracker() *notifyTracker {
 
 const notifySeenTTL = 10 * time.Minute
 
-// gcLocked drops expired seen entries. Caller must hold t.mu.
-func (t *notifyTracker) gcLocked(now time.Time) {
+func (t *notifyTracker) lock() time.Time {
+	t.mu.Lock()
+	now := time.Now()
 	for k, at := range t.seen {
 		if now.Sub(at) > notifySeenTTL {
 			delete(t.seen, k)
 		}
 	}
+	return now
 }
 
-// claim returns hints that are neither seen nor already in-flight, and marks
-// them in-flight so a concurrent scheduleNotify cannot double-fan-out the same
-// keys. Caller must confirm (mark) or release after the batch finishes.
-func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
-	t.mu.Lock()
+type notifyClaim struct {
+	t     *notifyTracker
+	hints []index.Entry
+}
+
+func (t *notifyTracker) claim(hints []index.Entry) notifyClaim {
+	t.lock()
 	defer t.mu.Unlock()
-	now := time.Now()
-	t.gcLocked(now)
 	var out []index.Entry
 	for _, h := range hints {
 		k := contentKeyFrom(h)
@@ -86,18 +77,15 @@ func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
 		t.inflight[k] = struct{}{}
 		out = append(out, h)
 	}
-	return out
+	return notifyClaim{t: t, hints: out}
 }
 
-// mark records keys as successfully notified and clears in-flight claims.
 func (t *notifyTracker) mark(hints []index.Entry) {
 	if len(hints) == 0 {
 		return
 	}
-	t.mu.Lock()
+	now := t.lock()
 	defer t.mu.Unlock()
-	now := time.Now()
-	t.gcLocked(now)
 	for _, h := range hints {
 		k := contentKeyFrom(h)
 		t.seen[k] = now
@@ -105,41 +93,38 @@ func (t *notifyTracker) mark(hints []index.Entry) {
 	}
 }
 
-// release drops in-flight claims without marking seen (batch had no success).
-func (t *notifyTracker) release(hints []index.Entry) {
-	if len(hints) == 0 {
+func (c notifyClaim) confirm() {
+	c.t.mark(c.hints)
+}
+
+func (c notifyClaim) release() {
+	if len(c.hints) == 0 {
 		return
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, h := range hints {
-		delete(t.inflight, contentKeyFrom(h))
+	c.t.lock()
+	defer c.t.mu.Unlock()
+	for _, h := range c.hints {
+		delete(c.t.inflight, contentKeyFrom(h))
 	}
 }
 
-// scheduleNotify fans out best-effort notifies to connected peer sessions
-// without blocking on peer I/O. Hints may be empty (wake-only). Returns true
-// when at least one notify goroutine was scheduled. See notifyTracker for how
-// hint keys are claimed, marked, and released.
 func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 	if ctx.Err() != nil || d.mesh == nil {
 		return false
 	}
 	sessions := d.mesh.Sessions()
 	if len(sessions) == 0 {
-		// Do not claim/mark keys: no peer could have been reached.
 		return false
 	}
 
-	var toSend []index.Entry
+	var claim notifyClaim
 	if len(hints) > 0 {
-		toSend = d.notifySeen.claim(hints)
-		// When all keys already confirmed or in-flight, skip to avoid storms.
-		if len(toSend) == 0 {
+		claim = d.notifySeen.claim(hints)
+		if len(claim.hints) == 0 {
 			return false
 		}
 	}
-	// else wake-only (toSend nil)
+	toSend := claim.hints
 
 	d.log.Debug("notify fan-out", "peers", len(sessions), "hints", len(toSend))
 
@@ -167,7 +152,7 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 			}
 			anyOK.Store(true)
 			if len(toSend) > 0 {
-				d.notifySeen.mark(toSend)
+				claim.confirm()
 			}
 		})
 	}
@@ -175,23 +160,18 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 		d.notifyWG.Go(func() {
 			batchWG.Wait()
 			if !anyOK.Load() {
-				d.notifySeen.release(toSend)
+				claim.release()
 			}
 		})
 	}
 	return true
 }
 
-// notifySession opens a stream on an established session and sends TypeNotify.
-// OpenStream hard failures Invalidate inside peer.Session; mid-stream Encode
-// failures Invalidate here so a half-dead session is not left until heartbeat.
-// Soft open/timeout (15s) remains non-fatal for the session.
 func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []index.Entry) error {
 	nctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	conn, err := sess.OpenStream(nctx)
 	if err != nil {
-		// OpenStream already applied soft-vs-hard Invalidate policy.
 		return err
 	}
 	defer conn.Close()
@@ -201,8 +181,6 @@ func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []
 		d.invalidateSessionOnHardIO(sess, err)
 		return err
 	}
-	// Optional NotifyOK; ignore errors (peer may just close without ack).
-	// Do not Invalidate on missing/failed ack — notify is best-effort.
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	ack, err := proto.Decode(conn)
 	if err == nil && ack.Header.Type == proto.TypeNotifyOK {
@@ -211,12 +189,7 @@ func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []
 	return nil
 }
 
-// onNotify handles an inbound TypeNotify: content-dedupe, schedule a pull.
-// Never commits index state from notify hints. Session membership is owned by
-// the peer roster (the sender is already connected).
 func (d *Daemon) onNotify(remoteNode string, hints []index.Entry) {
-	// If no hinted version would win LWW (including meta-only UpdatedAt/mode/mtime),
-	// ignore (no pull, no re-notify).
 	if len(hints) > 0 && d.alreadyHaveAll(hints) {
 		d.log.Debug("notify ignored; already have content", "remote_node", remoteNode, "hints", len(hints))
 		d.notifySeen.mark(hints)
@@ -226,16 +199,12 @@ func (d *Daemon) onNotify(remoteNode string, hints []index.Entry) {
 	d.requestPull()
 }
 
-// alreadyHaveAll reports whether every hint is fully covered by the local index
-// under the same LWW total order used by apply: if any remote hint would win
-// (content, tombstone, or meta-only), a pull is still needed.
 func (d *Daemon) alreadyHaveAll(hints []index.Entry) bool {
 	for _, h := range hints {
 		local, ok := d.idx.Get(h.Path)
 		if !ok {
 			return false
 		}
-		// index.Wins(local, remote): true when remote should replace local.
 		if index.Wins(local, h) {
 			return false
 		}
@@ -243,7 +212,6 @@ func (d *Daemon) alreadyHaveAll(hints []index.Entry) bool {
 	return true
 }
 
-// requestPull coalesces a pull wake-up for the main loop (non-blocking).
 func (d *Daemon) requestPull() {
 	if d == nil || d.needPull == nil {
 		return

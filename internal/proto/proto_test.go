@@ -95,16 +95,12 @@ func TestNotifyRoundTrip(t *testing.T) {
 }
 
 func TestDecodeRejectsOversizedTotal(t *testing.T) {
-	// Craft a header claiming a payload that would exceed MaxMessageSize with header.
-	// Small JSON header with huge PayloadLen.
 	h := []byte(`{"type":"file_data","payload_len":999999999}`)
 	var frame []byte
 	frame = append(frame, 0, 0, 0, 0)
-	// little-endian header len
 	frame[0] = byte(len(h))
 	frame[1] = byte(len(h) >> 8)
 	frame = append(frame, h...)
-	// no payload body — Decode should fail on total size before reading payload
 	_, err := proto.Decode(bytes.NewReader(frame))
 	if err == nil {
 		t.Fatal("expected oversized message error")

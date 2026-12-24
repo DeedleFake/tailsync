@@ -14,27 +14,47 @@ func TestNotifyTrackerClaimPreventsDoubleFanout(t *testing.T) {
 	tr := newNotifyTracker()
 	now := time.Now()
 	h := index.Entry{Path: "a", Hash: "h1", UpdatedAt: now}
-	got := tr.claim([]index.Entry{h})
-	if len(got) != 1 {
-		t.Fatalf("first claim: %d", len(got))
+	c := tr.claim([]index.Entry{h})
+	if len(c.hints) != 1 {
+		t.Fatalf("first claim: %d", len(c.hints))
 	}
-	got = tr.claim([]index.Entry{h})
-	if len(got) != 0 {
-		t.Fatalf("second claim while in-flight should be empty: %d", len(got))
+	if got := tr.claim([]index.Entry{h}); len(got.hints) != 0 {
+		t.Fatalf("second claim while in-flight should be empty: %d", len(got.hints))
 	}
-	tr.release([]index.Entry{h})
-	got = tr.claim([]index.Entry{h})
-	if len(got) != 1 {
-		t.Fatalf("after release claim again: %d", len(got))
+	c.release()
+	c = tr.claim([]index.Entry{h})
+	if len(c.hints) != 1 {
+		t.Fatalf("after release claim again: %d", len(c.hints))
 	}
-	tr.mark([]index.Entry{h})
-	got = tr.claim([]index.Entry{h})
-	if len(got) != 0 {
-		t.Fatalf("after mark claim should be empty: %d", len(got))
+	c.confirm()
+	if got := tr.claim([]index.Entry{h}); len(got.hints) != 0 {
+		t.Fatalf("after confirm claim should be empty: %d", len(got.hints))
 	}
 	newer := index.Entry{Path: "a", Hash: "h2", UpdatedAt: now}
-	if got := tr.claim([]index.Entry{newer}); len(got) != 1 {
-		t.Fatalf("new version should be claimable: %d", len(got))
+	if got := tr.claim([]index.Entry{newer}); len(got.hints) != 1 {
+		t.Fatalf("new version should be claimable: %d", len(got.hints))
+	}
+}
+
+func TestNotifyTrackerMetaOnlyChangeIsClaimable(t *testing.T) {
+	now := time.Now()
+	base := index.Entry{Path: "a", Hash: "h", Mode: 0o644, ModTime: now, UpdatedAt: now}
+	modeOnly := base
+	modeOnly.Mode = 0o600
+	mtimeOnly := base
+	mtimeOnly.ModTime = now.Add(time.Second)
+
+	for name, changed := range map[string]index.Entry{"mode": modeOnly, "mtime": mtimeOnly} {
+		t.Run(name, func(t *testing.T) {
+			tr := newNotifyTracker()
+			tr.claim([]index.Entry{base}).confirm()
+			if got := tr.claim([]index.Entry{base}); len(got.hints) != 0 {
+				t.Fatalf("seen entry claimable again: %d", len(got.hints))
+			}
+			if got := tr.claim([]index.Entry{changed}); len(got.hints) != 1 {
+				t.Fatalf("meta-only change with same UpdatedAt not claimable: %d", len(got.hints))
+			}
+		})
 	}
 }
 
@@ -44,11 +64,9 @@ func TestAlreadyHaveAll(t *testing.T) {
 	older := now.Add(-time.Hour)
 	d.idx.Set(index.Entry{Path: "a", Hash: "x", UpdatedAt: older, Mode: 0o644, ModTime: older})
 
-	// Same content, same meta, equal LWW → already have.
 	if !d.alreadyHaveAll([]index.Entry{{Path: "a", Hash: "x", UpdatedAt: older, Mode: 0o644, ModTime: older}}) {
 		t.Fatal("expected already have identical entry")
 	}
-	// Newer UpdatedAt same hash (meta-only style) → need pull.
 	if d.alreadyHaveAll([]index.Entry{{Path: "a", Hash: "x", UpdatedAt: now, Mode: 0o644, ModTime: now}}) {
 		t.Fatal("meta/LWW win should need pull")
 	}
@@ -65,27 +83,23 @@ func TestScheduleNotifyNoCandidatesDoesNotMark(t *testing.T) {
 	d.nodeID = "local"
 	d.cfg.NetMode = NetModePlain
 	d.cfg.Peers = nil
-	// No mesh → zero connected sessions.
 	now := time.Now()
 	hints := []index.Entry{{Path: "a", Hash: "h", UpdatedAt: now}}
 	if d.scheduleNotify(t.Context(), hints) {
 		t.Fatal("expected no fan-out with no mesh")
 	}
-	// Keys must stay claimable so a later peer can be notified.
-	if got := d.notifySeen.claim(hints); len(got) != 1 {
-		t.Fatalf("keys should not be marked without successful notify, claimable=%d", len(got))
+	if got := d.notifySeen.claim(hints); len(got.hints) != 1 {
+		t.Fatalf("keys should not be marked without successful notify, claimable=%d", len(got.hints))
 	}
 }
 
 func TestRequestPullSafeAfterNilDaemon(t *testing.T) {
 	var d *Daemon
-	d.requestPull() // must not panic
+	d.requestPull()
 	d = testDaemon(t)
-	d.requestPull() // needPull from New; must not panic
+	d.requestPull()
 }
 
-// TestLateRequestPullAndOnNotifyAfterRun locks the lifecycle gate: after Run
-// returns, needPull is still non-nil and late requestPull/onNotify must not panic.
 func TestLateRequestPullAndOnNotifyAfterRun(t *testing.T) {
 	dir := t.TempDir()
 	state := t.TempDir()
@@ -135,12 +149,10 @@ func TestLateRequestPullAndOnNotifyAfterRun(t *testing.T) {
 		t.Fatal("Run did not exit")
 	}
 
-	// Late callbacks after shutdown (handleStream / infect-and-die race with cancel).
 	d.requestPull()
 	d.onNotify("peer-x", []index.Entry{
 		{Path: "late.txt", Hash: "abc", UpdatedAt: time.Now()},
 	})
-	// needPull must still be the channel from New (never niled).
 	if d.needPull == nil {
 		t.Fatal("needPull was niled after Run")
 	}

@@ -7,29 +7,23 @@ import (
 	"time"
 )
 
-// Default discovery tuning.
 const (
 	DefaultDiscoveryConcurrency = 32
 	DefaultDiscoveryInterval    = 10 * time.Second
 	DefaultDialTimeout          = 30 * time.Second
 	discoveryBackoffBase        = 2 * time.Second
 	discoveryBackoffMax         = 5 * time.Minute
-	// After this many consecutive failures, park at max backoff (never ban).
-	discoveryBackoffParkAfter = 5
+	discoveryBackoffParkAfter   = 5
 )
 
-// Discovery continuously dials candidates that are not yet connected.
-// The in-flight semaphore is released before backoff accounting so other
-// peers can dial while a failed address waits. Kick is non-blocking.
 type Discovery struct {
 	roster     *Roster
 	log        *slog.Logger
 	interval   time.Duration
-	timeout    time.Duration // dial + handshake
+	timeout    time.Duration
 	candidates func(ctx context.Context) []string
 	dialPeer   func(ctx context.Context, addr string) error
 
-	// sem is a lifetime in-flight dial semaphore (not recreated per tick).
 	sem  chan struct{}
 	kick chan struct{}
 
@@ -43,8 +37,8 @@ type addrBackoff struct {
 	streak int
 }
 
-// newDiscovery expects cfg to already hold defaults (see NewManager).
 func newDiscovery(roster *Roster, cfg Config, dialPeer func(ctx context.Context, addr string) error) *Discovery {
+	cfg = cfg.withDefaults()
 	return &Discovery{
 		roster:     roster,
 		log:        cfg.Logger,
@@ -59,7 +53,6 @@ func newDiscovery(roster *Roster, cfg Config, dialPeer func(ctx context.Context,
 	}
 }
 
-// Run dials candidates until ctx is cancelled. Ticks run one at a time.
 func (d *Discovery) Run(ctx context.Context) {
 	if d.candidates == nil {
 		return
@@ -78,8 +71,6 @@ func (d *Discovery) Run(ctx context.Context) {
 	}
 }
 
-// Kick requests an immediate discovery pass without blocking the caller.
-// Coalesces with an already-queued pass.
 func (d *Discovery) Kick() {
 	select {
 	case d.kick <- struct{}{}:
@@ -118,8 +109,6 @@ func (d *Discovery) tick(ctx context.Context) {
 	wg.Wait()
 }
 
-// tryBeginDial claims addr for dialing if it is not already in-flight and not
-// in backoff. Returns false when the dial should be skipped.
 func (d *Discovery) tryBeginDial(addr string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -8,8 +8,6 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// streamConn presents a single QUIC stream as a net.Conn without closing the
-// underlying peer connection (streams are one-off ops on a long-lived session).
 type streamConn struct {
 	str   *quic.Stream
 	qconn *quic.Conn

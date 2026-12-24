@@ -41,7 +41,6 @@ func TestScanDetectsAddModifyDelete(t *testing.T) {
 	now := fixed
 
 	idx := index.New()
-	// Empty index: all files are adds.
 	res, err := idx.Scan(context.Background(), openRoot(t, root), now)
 	if err != nil {
 		t.Fatal(err)
@@ -56,12 +55,10 @@ func TestScanDetectsAddModifyDelete(t *testing.T) {
 	}
 	idx.Apply(res)
 
-	// Modify change.txt and delete gone.txt on disk.
 	writeFile(t, root, "change.txt", "v2-longer")
 	if err := os.Remove(filepath.Join(root, "gone.txt")); err != nil {
 		t.Fatal(err)
 	}
-	// Add new file.
 	writeFile(t, root, "new.txt", "new")
 
 	later := fixed.Add(time.Hour)
@@ -99,7 +96,6 @@ func TestScanDetectsAddModifyDelete(t *testing.T) {
 }
 
 func TestOfflineDeletionOnlyInIndex(t *testing.T) {
-	// Simulate: index has file, disk never had it this run (deleted while offline).
 	root := t.TempDir()
 	idx := index.New()
 	idx.Set(index.Entry{
@@ -165,7 +161,6 @@ func TestScanHashesContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// sha256("hello")
 	want := "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 	if len(res) != 1 || res[0].Entry.Hash != want {
 		t.Fatalf("got %+v want hash %s", res, want)
@@ -185,7 +180,6 @@ func TestModeOnlyChange(t *testing.T) {
 	if err := os.Chmod(p, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Preserve mtime so hash fast-path still applies; mode still differs.
 	fi, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +216,6 @@ func TestMtimeOnlyChange(t *testing.T) {
 		t.Fatal("missing entry")
 	}
 
-	// touch: advance mtime without changing content or mode.
 	newMT := prev.ModTime.Add(2 * time.Hour)
 	p := filepath.Join(root, "t.txt")
 	if err := os.Chtimes(p, newMT, newMT); err != nil {
@@ -253,7 +246,6 @@ func TestMtimeOnlyChange(t *testing.T) {
 		t.Fatalf("mode should be unchanged: got %o want %o", c.Mode, prev.Mode)
 	}
 
-	// No-op scan: nothing changed on disk → no changes.
 	idx.Apply(res2)
 	res3, err := idx.Scan(context.Background(), openRoot(t, root), now)
 	if err != nil {
@@ -339,7 +331,6 @@ func TestApplyDoesNotClobberNewer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Peer applied a newer entry before Apply.
 	newer := res[0].Entry
 	newer.Hash = "peer-newer"
 	newer.UpdatedAt = newer.UpdatedAt.Add(time.Hour)

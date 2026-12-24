@@ -33,7 +33,7 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 		ServerTLS:         serverTLS,
 		DialTimeout:       2 * time.Second,
 		HandshakeTimeout:  2 * time.Second,
-		HeartbeatInterval: time.Hour, // disable for test noise
+		HeartbeatInterval: time.Hour,
 		Candidates: func(ctx context.Context) []string {
 			return []string{addrB}
 		},
@@ -81,7 +81,6 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 	defer ma.Close()
 	defer mb.Close()
 
-	// Wait for connection.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(ma.Sessions()) > 0 && len(mb.Sessions()) > 0 {
@@ -96,11 +95,8 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 		t.Fatal("b has no peers")
 	}
 
-	// Notify stream on persistent session.
 	sess := ma.Session("node-b")
 	if sess == nil {
-		// Might be connected under reverse if b dialed first and a's session is inbound.
-		// Snapshot tells us the peer id.
 		for _, s := range ma.Sessions() {
 			sess = s
 			break
@@ -127,7 +123,6 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 		t.Fatalf("got %q", msg.Header.Type)
 	}
 
-	// Second stream on same session (no re-Hello).
 	stream2, err := sess.OpenStream(sctx)
 	if err != nil {
 		t.Fatal(err)
@@ -139,8 +134,6 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 	_ = stream2.Close()
 }
 
-// TestActivateIfCurrentRejectsNonCurrent covers the post-Install race path:
-// activate must not report success for a session that is no longer roster current.
 func TestActivateIfCurrentRejectsNonCurrent(t *testing.T) {
 	r := NewRoster()
 	m := &Manager{
@@ -154,23 +147,22 @@ func TestActivateIfCurrentRejectsNonCurrent(t *testing.T) {
 	}
 	s1 := newSession("b", "a", "", true, nil, slog.Default(), nil)
 	s2 := newSession("b", "a", "", true, nil, slog.Default(), nil)
-	if ok, _ := r.Install(s1); !ok {
+	if !r.Install(s1) {
 		t.Fatal("install s1")
 	}
 	s1.markUnhealthy()
-	ok, old := r.Install(s2)
-	if !ok || old != s1 {
-		t.Fatalf("replace: ok=%v old=%v", ok, old)
+	if !r.Install(s2) {
+		t.Fatal("replace s1")
 	}
-	if m.activateIfCurrent(context.Background(), s1) {
+	stray := newSession("b", "a", "", true, nil, slog.Default(), nil)
+	if m.activateIfCurrent(context.Background(), stray) {
 		t.Fatal("must reject non-current session")
 	}
-	if !s1.Closed() {
+	if !stray.Closed() {
 		t.Fatal("discard should close non-current")
 	}
-	// Winner remains current and not closed by discard of loser.
-	if r.Get("b") != s2 {
-		t.Fatal("s2 should remain current")
+	if r.Get("b") != s2 || s2.Closed() {
+		t.Fatal("s2 should remain current and open")
 	}
 }
 

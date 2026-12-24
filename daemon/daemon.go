@@ -1,15 +1,6 @@
 // Package daemon is the public library API for running the tailsync
 // synchronization service. Embedders (CLI, Android app wrappers, other hosts)
 // construct a [Daemon] with [New] and call [Daemon.Run].
-//
-// The CLI lives in cmd/tailsync. Android/gomobile bind packages should live in
-// the app repository and depend on this package rather than a bind surface here.
-//
-// # Unstable hooks
-//
-// [Config.AfterReconcile], [Config.AfterSyncPeers], and [Config.AfterNotify]
-// exist for in-module tests. They are not a supported production embedder API
-// and may change or be removed without notice.
 package daemon
 
 import (
@@ -34,39 +25,20 @@ import (
 // Config field is zero. CLI flags and embedder UIs should reference these
 // rather than re-hardcoding.
 const (
-	DefaultPort         = 5960
-	DefaultScanInterval = 30 * time.Second
-	DefaultSyncInterval = 45 * time.Second
-	// DefaultWatchDebounce is how long to wait after an FS event before
-	// reconciling when filesystem watching is active.
-	DefaultWatchDebounce = time.Second
-	// DefaultBlockSize is the rsync-style delta block size when Config.BlockSize
-	// is zero (4096 bytes).
-	DefaultBlockSize = 4096
-	// DefaultMaxFileBytes is the max single-file size loaded into memory for
-	// transfer/delta (v1 keeps whole-file buffers). Wire framing is capped
-	// separately so peer messages cannot allocate unboundedly.
-	DefaultMaxFileBytes = 64 << 20 // 64 MiB
-	// DefaultDialTimeout is how long an outbound peer dial/handshake may block
-	// before failing during discovery.
-	DefaultDialTimeout = 30 * time.Second
-	// DefaultTombstoneTTL is how long deletion tombstones are retained before
-	// garbage collection when Config.TombstoneTTL is zero (30 days).
-	DefaultTombstoneTTL = 30 * 24 * time.Hour
-	// DefaultDiscoveryConcurrency caps concurrent discovery dials (in-flight only).
-	DefaultDiscoveryConcurrency = 32
-	// DefaultPullStreamConcurrency caps concurrent pull streams across peers
-	// (each may buffer up to MaxFileBytes).
+	DefaultPort                  = 5960
+	DefaultScanInterval          = 30 * time.Second
+	DefaultSyncInterval          = 45 * time.Second
+	DefaultWatchDebounce         = time.Second
+	DefaultBlockSize             = 4096
+	DefaultMaxFileBytes          = 64 << 20
+	DefaultDialTimeout           = 30 * time.Second
+	DefaultTombstoneTTL          = 30 * 24 * time.Hour
+	DefaultDiscoveryConcurrency  = 32
 	DefaultPullStreamConcurrency = 8
-	// DefaultHeartbeatInterval is the app-level ping interval on each session.
-	DefaultHeartbeatInterval = 20 * time.Second
-	// maxParallelNotifies caps concurrent notify streams so a large connected
-	// set cannot open unbounded streams per local change. Fan-out is still
-	// fire-and-forget w.r.t. the main loop (no batch Wait).
-	maxParallelNotifies = 16
+	DefaultHeartbeatInterval     = 20 * time.Second
+	maxParallelNotifies          = 16
 )
 
-// Config holds daemon configuration.
 type Config struct {
 	// Dir is the directory to synchronize (required).
 	Dir string
@@ -99,8 +71,7 @@ type Config struct {
 	// DisableWatch skips filesystem watching and relies on ScanInterval only.
 	// Useful in tests and on platforms where watching is unavailable.
 	DisableWatch bool
-	// BlockSize for rsync-style signatures.
-	BlockSize int
+	BlockSize    int
 	// MaxFileBytes rejects local files larger than this for serve/pull (0 = default).
 	MaxFileBytes int64
 	// DialTimeout is the max wait for an outbound peer QUIC dial+handshake
@@ -148,98 +119,43 @@ type Config struct {
 	// most once per distinct URL per listen attempt. Must return quickly.
 	// Not used for host or plain modes. Never receives AuthKey material.
 	OnAuthURL func(url string)
-	// AfterReconcile, if non-nil, is called after each successful reconcile with
-	// whether peer-visible local index content changed.
-	//
-	// Unstable / test-only: not a supported production API; may change or be
-	// removed without notice. Must return quickly and must not call back into
-	// the daemon.
-	AfterReconcile func(changed bool)
-	// AfterSyncPeers, if non-nil, is called after each pullPeers batch completes
-	// (including empty peer lists).
-	//
-	// Unstable / test-only: not a supported production API; may change or be
-	// removed without notice. Must return quickly and must not call back into
-	// the daemon.
-	AfterSyncPeers func()
-	// AfterNotify, if non-nil, is called when scheduleNotify actually schedules
-	// at least one notify goroutine (not when deduped or no candidates; not
-	// after each peer dial finishes).
-	//
-	// Unstable / test-only: not a supported production API; may change or be
-	// removed without notice. Must return quickly and must not call back into
-	// the daemon.
-	AfterNotify func()
+
+	hooks testHooks
 }
 
-// Daemon is the synchronization service.
-//
-// Locking:
-//
-//   - syncMu serializes multi-step local reconcile and remote apply (decide →
-//     optional network → re-check LWW → disk/index commit). Concurrent peer
-//     applies may run network I/O in parallel while unlocked; only decide and
-//     commit hold syncMu. The main Run loop keeps reconcile→notify responsive;
-//     pull batches run on one worker goroutine (pullWG) and do not block
-//     notify scheduling. Notify fan-out is fire-and-forget and does not hold
-//     syncMu.
-//   - index.Index has its own RWMutex for map access. Holding syncMu does not
-//     replace index locks; index methods still lock internally. Callers that
-//     need a stable multi-step view of the index relative to disk must hold
-//     syncMu around the whole operation (see reconcile, applyRemote).
+type testHooks struct {
+	AfterReconcile func(changed bool)
+	AfterSyncPeers func()
+	AfterNotify    func()
+}
+
 type Daemon struct {
-	cfg    Config
-	log    *slog.Logger
-	idx    *index.Index
-	server *tsnet.Server // NetModeTSNet only
-	local  *local.Client // NetModeHost
-	// mesh owns shared QUIC transports, roster, and discovery.
-	mesh *peer.Manager
-	// quicTLS is the server TLS config (ephemeral self-signed cert) for QUIC.
+	cfg     Config
+	log     *slog.Logger
+	idx     *index.Index
+	server  *tsnet.Server
+	local   *local.Client
+	mesh    *peer.Manager
 	quicTLS *tls.Config
-	// root confines sync-tree filesystem I/O to cfg.Dir (opened for Run).
-	root *os.Root
+	root    *os.Root
 
-	// syncMu serializes reconcile and remote apply commits (see package comment).
-	syncMu sync.Mutex
+	sync syncState
 
-	// injectNetChange is mon.InjectEvent after tsnet Up; nil otherwise.
-	// Atomic so embedder InjectNetworkChange can race shutdown.
 	injectNetChange atomic.Pointer[func()]
 
-	// meshGate is the compiled mesh-trust policy (last Self snapshot). Set at
-	// listen and refreshed on status discovery; Hello reads it without
-	// re-fetching Self on every handshake. Nil when unknown.
 	meshGate atomic.Pointer[meshGate]
 
-	// streamWG tracks in-flight handleStream goroutines so Run can drain them
-	// before closing root (avoids nil/use-after-close races on d.root).
 	streamWG sync.WaitGroup
-	// notifyWG tracks fire-and-forget notify streams; joined on shutdown before
-	// root/network teardown so handlers never see nil shared resources.
 	notifyWG sync.WaitGroup
-	// pullWG tracks the pull worker; joined on shutdown with
-	// notifyWG so pull streams cannot use root after close.
-	pullWG sync.WaitGroup
+	pullWG   sync.WaitGroup
 
-	// nodeID is the protocol identity. Set during listen before accept/sync
-	// goroutines run; treated as immutable for the rest of Run.
 	nodeID string
 
-	// appliesSinceSave counts successful index mutations since last Save.
-	// Touched only while holding syncMu.
-	appliesSinceSave int
-
-	// pullSem limits concurrent content pull streams across peers.
-	pullSem semaphore
-	// serveSem limits concurrent inbound serve ops (manifest/file/delta).
+	pullSem  semaphore
 	serveSem semaphore
 
-	// notifySeen dedupes content keys successfully advertised (storm prevention).
 	notifySeen *notifyTracker
-	// needPull wakes the pull worker. It is allocated in New and never niled,
-	// so requestPull is safe concurrent with onNotify and Run shutdown.
-	needPull signal
+	needPull   signal
 }
 
 // InjectNetworkChange signals tsnet's netmon that host connectivity changed
@@ -263,7 +179,6 @@ func (d *Daemon) setInjectNetChange(f func()) {
 	d.injectNetChange.Store(&f)
 }
 
-// New constructs a Daemon from cfg (does not start it).
 func New(cfg Config) (*Daemon, error) {
 	if cfg.Dir == "" {
 		return nil, fmt.Errorf("sync directory is required")
@@ -282,8 +197,6 @@ func New(cfg Config) (*Daemon, error) {
 			return nil, fmt.Errorf("resolve state dir: %w", err)
 		}
 	}
-	// Hostname defaults for tsnet (advertised name) and plain (protocol id).
-	// Host mode fills identity from LocalAPI during listen when empty.
 	if cfg.Hostname == "" && cfg.NetMode != NetModeHost {
 		host, _ := os.Hostname()
 		if host == "" {
@@ -335,7 +248,6 @@ func positive[T int | int64 | time.Duration](v, def T) T {
 	return v
 }
 
-// fileMode returns mode, or 0o644 when mode is zero (peer omitted permissions).
 func fileMode(mode os.FileMode) os.FileMode {
 	if mode == 0 {
 		return 0o644

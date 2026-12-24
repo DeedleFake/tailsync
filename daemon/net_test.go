@@ -20,7 +20,6 @@ import (
 	"deedles.dev/tailsync/internal/delta"
 )
 
-// test user IDs for PeerStatus / WhoIs ownership fixtures
 const (
 	testUserSelf  tailcfg.UserID = 1001
 	testUserOther tailcfg.UserID = 2002
@@ -80,24 +79,23 @@ func TestPeersFromStatus(t *testing.T) {
 				ID:       "peer2",
 				HostName: "other",
 				DNSName:  "other.tailnet.ts.net.",
-				Online:   false, // offline — skip
+				Online:   false,
 				UserID:   testUserSelf,
 			},
 			key.NewNode().Public(): {
 				ID:       "peer3",
 				HostName: "laptop",
 				DNSName:  "laptop.tailnet.ts.net.",
-				Online:   true, // no IP → MagicDNS fallback
+				Online:   true,
 				UserID:   testUserSelf,
 			},
 			key.NewNode().Public(): {
-				ID:       "self", // same StableID as Self — skip
+				ID:       "self",
 				HostName: "me",
 				DNSName:  "me.tailnet.ts.net.",
 				Online:   true,
 				UserID:   testUserSelf,
 			},
-			// Distinct node sharing Self HostName must still be discovered.
 			key.NewNode().Public(): {
 				ID:           "clone",
 				HostName:     "me",
@@ -111,9 +109,9 @@ func TestPeersFromStatus(t *testing.T) {
 
 	got := peersFromStatus(st, 5960, mustMeshGate(t, st.Self, ""))
 	wantSet := map[string]bool{
-		"100.64.0.2:5960":            true, // prefers IP over MagicDNS
-		"laptop.tailnet.ts.net:5960": true, // DNS fallback when no IP
-		"100.64.0.9:5960":            true, // shared HostName still dialed
+		"100.64.0.2:5960":            true,
+		"laptop.tailnet.ts.net:5960": true,
+		"100.64.0.9:5960":            true,
 	}
 	if len(got) != len(wantSet) {
 		t.Fatalf("got %v", got)
@@ -126,7 +124,6 @@ func TestPeersFromStatus(t *testing.T) {
 }
 
 func TestPeersFromStatusUntaggedSelf(t *testing.T) {
-	// Realistic tagged node uses synthetic tagged-devices UserID, not Self.
 	const taggedDevicesUser tailcfg.UserID = 9999
 	tagServer := views.SliceOf([]string{"tag:server"})
 	mullvadTags := views.SliceOf([]string{mullvadExitNodeTag})
@@ -145,7 +142,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				UserID:       testUserSelf,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2")},
 			},
-			// Same UserID + tags still allowed for untagged Self (policy is UserID).
 			key.NewNode().Public(): {
 				ID:           "tagged-same-uid",
 				HostName:     "server",
@@ -155,7 +151,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				Tags:         &tagServer,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.8")},
 			},
-			// Typical tagged node: tagged-devices user — not same UserID.
 			key.NewNode().Public(): {
 				ID:           "tagged-devices",
 				HostName:     "nas",
@@ -165,7 +160,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				Tags:         &tagServer,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.80")},
 			},
-			// Other user's machine on the same multi-user tailnet.
 			key.NewNode().Public(): {
 				ID:           "coworker",
 				HostName:     "coworker-pc",
@@ -174,7 +168,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				UserID:       testUserOther,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.3")},
 			},
-			// Shared-in device (foreign owner).
 			key.NewNode().Public(): {
 				ID:           "shared-in",
 				HostName:     "friend-phone",
@@ -183,7 +176,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				UserID:       testUserOther,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.4")},
 			},
-			// Sharee-only netmap entry (recipient of a share we made).
 			key.NewNode().Public(): {
 				ID:           "sharee",
 				HostName:     "sharee-laptop",
@@ -193,7 +185,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				ShareeNode:   true,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.5")},
 			},
-			// Same user id but ShareeNode must still be excluded.
 			key.NewNode().Public(): {
 				ID:           "weird-sharee",
 				HostName:     "weird",
@@ -203,7 +194,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				ShareeNode:   true,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.6")},
 			},
-			// Zero UserID on peer — fail closed.
 			key.NewNode().Public(): {
 				ID:           "unknown-owner",
 				HostName:     "unknown",
@@ -212,7 +202,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				UserID:       0,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.7")},
 			},
-			// User-run exit node owned by self remains a candidate.
 			key.NewNode().Public(): {
 				ID:             "home-exit",
 				HostName:       "home-exit",
@@ -222,7 +211,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				ExitNodeOption: true,
 				TailscaleIPs:   []netip.Addr{netip.MustParseAddr("100.64.0.60")},
 			},
-			// Mullvad by tag (even if UserID matched — real shape uses tag).
 			key.NewNode().Public(): {
 				ID:             "mullvad-tag",
 				HostName:       "se-mma-wg-001",
@@ -233,7 +221,6 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 				Tags:           &mullvadTags,
 				TailscaleIPs:   []netip.Addr{netip.MustParseAddr("100.64.0.50")},
 			},
-			// Mullvad by DNS suffix alone (without relying on other UserID).
 			key.NewNode().Public(): {
 				ID:             "mullvad-dns",
 				HostName:       "se-mma-wg-002",
@@ -249,8 +236,8 @@ func TestPeersFromStatusUntaggedSelf(t *testing.T) {
 	got := peersFromStatus(st, 5960, mustMeshGate(t, st.Self, ""))
 	wantSet := map[string]bool{
 		"100.64.0.2:5960":  true,
-		"100.64.0.8:5960":  true, // same UserID even if tagged
-		"100.64.0.60:5960": true, // user-run exit node
+		"100.64.0.8:5960":  true,
+		"100.64.0.60:5960": true,
 	}
 	if len(got) != len(wantSet) {
 		t.Fatalf("got %v", got)
@@ -268,7 +255,6 @@ func TestPeersFromStatusTaggedSelf(t *testing.T) {
 	tagMesh := views.SliceOf([]string{mesh})
 	tagMeshServer := views.SliceOf([]string{mesh, "tag:server"})
 	tagServerOnly := views.SliceOf([]string{"tag:server"})
-	// Self has mesh + broad tag; only mesh membership should matter.
 	tagSelf := views.SliceOf([]string{mesh, "tag:server"})
 	st := &ipnstate.Status{
 		Self: &ipnstate.PeerStatus{
@@ -278,7 +264,6 @@ func TestPeersFromStatusTaggedSelf(t *testing.T) {
 			Tags:    &tagSelf,
 		},
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			// Has mesh tag — allow.
 			key.NewNode().Public(): {
 				ID:           "peer-mesh",
 				Online:       true,
@@ -286,7 +271,6 @@ func TestPeersFromStatusTaggedSelf(t *testing.T) {
 				Tags:         &tagMesh,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.10")},
 			},
-			// Mesh + extra tags — allow (extra tags ignored).
 			key.NewNode().Public(): {
 				ID:           "peer-both",
 				Online:       true,
@@ -294,7 +278,6 @@ func TestPeersFromStatusTaggedSelf(t *testing.T) {
 				Tags:         &tagMeshServer,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.11")},
 			},
-			// Shared broad tag only — deny (would have been allowed under intersect).
 			key.NewNode().Public(): {
 				ID:           "peer-server-only",
 				Online:       true,
@@ -302,14 +285,12 @@ func TestPeersFromStatusTaggedSelf(t *testing.T) {
 				Tags:         &tagServerOnly,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.12")},
 			},
-			// Untagged same synthetic user — tagged Self ignores UserID.
 			key.NewNode().Public(): {
 				ID:           "untagged",
 				Online:       true,
 				UserID:       taggedDevicesUser,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.13")},
 			},
-			// Human user machine — not tagged.
 			key.NewNode().Public(): {
 				ID:           "laptop",
 				Online:       true,
@@ -333,7 +314,6 @@ func TestPeersFromStatusTaggedSelf(t *testing.T) {
 		}
 	}
 
-	// Missing mesh tag on config → gate construction fails (fail closed).
 	if _, err := newMeshGate(meshIdentityFromPeerStatus(st.Self), ""); err == nil {
 		t.Fatal("empty mesh tag want error")
 	}
@@ -365,7 +345,6 @@ func TestPeersFromStatusFailClosedNoSelfUser(t *testing.T) {
 	}, 5960, gZero); len(got) != 0 {
 		t.Fatalf("zero self UserID: %v", got)
 	}
-	// Tagged Self does not use UserID; untagged peer is not a candidate.
 	tagServer := views.SliceOf([]string{"tag:server"})
 	tagSelf := &ipnstate.PeerStatus{ID: "self", UserID: testUserSelf, Tags: &tagServer}
 	got := peersFromStatus(&ipnstate.Status{
@@ -412,12 +391,10 @@ func TestMeshGateAllows(t *testing.T) {
 		t.Fatal("same user")
 	}
 
-	// Untagged self: UserID match even if peer is tagged.
 	if !g.allows(meshIdentity{user: testUserSelf, tags: []string{"tag:server"}}) {
 		t.Fatal("untagged self + tagged peer same user")
 	}
 
-	// Tagged self: mesh tag only; UserID ignored.
 	const mesh = "tag:tailsync"
 	taggedSelf := meshIdentity{user: 9999, tags: []string{mesh, "tag:server"}}
 	tg, err := newMeshGate(taggedSelf, mesh)
@@ -436,12 +413,10 @@ func TestMeshGateAllows(t *testing.T) {
 	if _, err := newMeshGate(taggedSelf, ""); err == nil {
 		t.Fatal("empty mesh tag fail closed")
 	}
-	// Self does not carry configured mesh tag.
 	if _, err := newMeshGate(meshIdentity{tags: []string{"tag:server"}}, mesh); err == nil {
 		t.Fatal("self missing mesh tag")
 	}
 
-	// Mullvad always denied.
 	if g.allows(meshIdentity{user: testUserSelf, tags: []string{mullvadExitNodeTag}}) {
 		t.Fatal("mullvad tag")
 	}
@@ -480,7 +455,6 @@ func TestParseMeshTag(t *testing.T) {
 	if err != nil || got != "tag:tailsync" {
 		t.Fatalf("trim: got %q, %v", got, err)
 	}
-	// Case is normalized so it matches control-plane tags at listen.
 	got, err = parseMeshTag("tag:TailSync")
 	if err != nil || got != "tag:tailsync" {
 		t.Fatalf("lower: got %q, %v", got, err)
@@ -550,8 +524,6 @@ func TestFilterSelfHostname(t *testing.T) {
 }
 
 func TestClaimedMatchesWhoIs(t *testing.T) {
-	// Minimal WhoIs-shaped node via apitype is awkward without full Node;
-	// exercise matching helper with constructed response.
 	who := &apitype.WhoIsResponse{
 		Node: &tailcfg.Node{
 			Name:     "peer.tailnet.ts.net.",
@@ -573,7 +545,6 @@ func TestClaimedMatchesWhoIs(t *testing.T) {
 	if claimedMatchesWhoIs("", who) {
 		t.Fatal("empty claim")
 	}
-	// Reverse prefix must not match (would allow multi-identity extension).
 	if claimedMatchesWhoIs("peer.tailnet.ts.net.evil", who) {
 		t.Fatal("extended claim must not match via reverse prefix")
 	}
@@ -582,8 +553,6 @@ func TestClaimedMatchesWhoIs(t *testing.T) {
 	}
 }
 
-// whoIsNode builds a WhoIs Node with valid Hostinfo (required for fail-closed
-// sharee detection). ShareeNode defaults to false unless set on hi.
 func whoIsNode(user tailcfg.UserID, name string, tags []string, hi *tailcfg.Hostinfo) *tailcfg.Node {
 	if hi == nil {
 		hi = &tailcfg.Hostinfo{}
@@ -594,7 +563,6 @@ func whoIsNode(user tailcfg.UserID, name string, tags []string, hi *tailcfg.Host
 }
 
 func TestMeshGateFromWhoIs(t *testing.T) {
-	// WhoIs path: compile gate from Self PeerStatus, allow via meshIdentityFromWhoIs.
 	self := &ipnstate.PeerStatus{UserID: testUserSelf}
 	g := mustMeshGate(t, self, "")
 	same := &apitype.WhoIsResponse{
@@ -627,21 +595,18 @@ func TestMeshGateFromWhoIs(t *testing.T) {
 		t.Fatal("nil who")
 	}
 
-	// Missing Hostinfo: fail closed (unknown sharee must not authenticate).
 	if _, ok := meshIdentityFromWhoIs(&apitype.WhoIsResponse{
 		Node: &tailcfg.Node{User: testUserSelf, Name: "peer.tailnet.ts.net."},
 	}); ok {
 		t.Fatal("missing Hostinfo want ok=false")
 	}
 
-	// ShareeNode must not authenticate.
 	shareeNode := whoIsNode(testUserSelf, "", nil, &tailcfg.Hostinfo{ShareeNode: true})
 	pid, ok = meshIdentityFromWhoIs(&apitype.WhoIsResponse{Node: shareeNode})
 	if !ok || g.allows(pid) {
 		t.Fatal("sharee node")
 	}
 
-	// Untagged self allows same-user tagged peer.
 	pid, ok = meshIdentityFromWhoIs(&apitype.WhoIsResponse{
 		Node: whoIsNode(testUserSelf, "", []string{"tag:server"}, nil),
 	})
@@ -649,7 +614,6 @@ func TestMeshGateFromWhoIs(t *testing.T) {
 		t.Fatal("untagged self + tagged peer same user")
 	}
 
-	// Tagged self: mesh tag, not UserID.
 	const mesh = "tag:tailsync"
 	tagMesh := views.SliceOf([]string{mesh, "tag:server"})
 	taggedSelf := &ipnstate.PeerStatus{UserID: 9999, Tags: &tagMesh}
@@ -671,7 +635,6 @@ func TestMeshGateFromWhoIs(t *testing.T) {
 		t.Fatal("broad tag only must not match")
 	}
 
-	// Explicit Mullvad markers on WhoIs path (tag and/or DNS).
 	pid, ok = meshIdentityFromWhoIs(&apitype.WhoIsResponse{
 		Node: whoIsNode(testUserSelf, "se.tailnet.ts.net.", []string{mullvadExitNodeTag}, nil),
 	})
@@ -737,7 +700,7 @@ func TestInjectNetworkChangeNilSafeAndConcurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.InjectNetworkChange() // no inject registered yet
+	d.InjectNetworkChange()
 
 	var calls atomic.Int64
 	d.setInjectNetChange(func() { calls.Add(1) })

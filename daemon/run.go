@@ -10,8 +10,6 @@ import (
 	"deedles.dev/tailsync/internal/index"
 )
 
-// signal coalesces multiple requests into a single buffered wake-up so the
-// Run loop never blocks a producer and never stacks unbounded work.
 type signal chan struct{}
 
 func newSignal() signal {
@@ -26,13 +24,6 @@ func (s signal) request() {
 }
 
 // Run starts the daemon until ctx is cancelled.
-//
-// Main loop roles:
-//   - FS watch (debounced) and ScanInterval both request reconcile
-//   - successful reconcile with peer-visible changes fans out best-effort
-//     notifies on persistent peer sessions (fire-and-forget)
-//   - SyncInterval and inbound notifies wake one background pull worker so long pull batches do not delay reconcile→notify
-//   - peer discovery and session accept run in the peer manager
 func (d *Daemon) Run(ctx context.Context) error {
 	if err := os.MkdirAll(d.cfg.StateDir, 0o755); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
@@ -46,9 +37,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return fmt.Errorf("open sync root: %w", err)
 	}
 	d.root = root
-	// Close root only after in-flight handlers finish (see network defer below).
-	// Use the local root variable so we never race a nil field on method calls.
+	stopWatch := func() {}
 	defer func() {
+		stopWatch()
+		d.closeMesh()
+		d.streamWG.Wait()
+		d.pullWG.Wait()
+		d.notifyWG.Wait()
+		d.closeNetworkBackend()
 		_ = root.Close()
 		d.root = nil
 	}()
@@ -59,43 +55,24 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return fmt.Errorf("load index: %w", err)
 	}
 	d.idx = idx
-	// nodeID may be refined during listen (host mode uses LocalAPI Self).
 	d.nodeID = d.cfg.Hostname
 
-	// Initial reconcile: detect offline deletions and local changes.
-	// Peer pull runs after listen; if this applied offline changes, the
-	// immediate pull + notify catch-up exchanges without waiting for
-	// SyncInterval alone.
+	hooks := d.cfg.hooks
 	changed, hints, err := d.reconcile(ctx)
 	if err != nil {
 		return fmt.Errorf("initial reconcile: %w", err)
 	}
-	if d.cfg.AfterReconcile != nil {
-		d.cfg.AfterReconcile(changed)
+	if hooks.AfterReconcile != nil {
+		hooks.AfterReconcile(changed)
 	}
 
 	if err := d.listen(ctx); err != nil {
 		return err
 	}
 
-	// On every exit path: close mesh first (stops accept/serve, tears down
-	// sessions), then drain handlers that may still finish, then tsnet/local.
-	// Registered after the root-close defer so this runs first (LIFO) and
-	// Wait completes before root.Close.
-	defer func() {
-		d.closeMesh()
-		d.streamWG.Wait()
-		d.pullWG.Wait()
-		d.notifyWG.Wait()
-		d.closeNetworkBackend()
-	}()
-
 	needReconcile := newSignal()
 
-	// FS watch goroutine: must stop before root closes. stop waits for the
-	// watcher to exit and Close itself (no use-after-close).
-	stopWatch := d.startFSWatch(ctx, needReconcile.request)
-	defer stopWatch()
+	stopWatch = d.startFSWatch(ctx, needReconcile.request)
 
 	d.log.Info("tailsync started",
 		"dir", d.cfg.Dir,
@@ -118,9 +95,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 	syncTick := time.NewTicker(d.cfg.SyncInterval)
 	defer syncTick.Stop()
 
-	// One background pull worker keeps reconcile→notify responsive during long
-	// pull batches. needPull holds one slot, so requests made during a batch
-	// coalesce into a single follow-up batch.
 	d.pullWG.Go(func() {
 		for {
 			select {
@@ -129,20 +103,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 			case <-d.needPull:
 			}
 			d.pullPeers(ctx)
-			if d.cfg.AfterSyncPeers != nil {
-				d.cfg.AfterSyncPeers()
+			if hooks.AfterSyncPeers != nil {
+				hooks.AfterSyncPeers()
 			}
 		}
 	})
 
-	// Notify for initial local changes (if any), then bootstrap pull.
-	// Non-blocking discovery kick (coalesced; discovery.Run also ticks immediately).
 	if d.mesh != nil {
 		d.mesh.KickDiscovery()
 	}
 	if changed {
-		if d.scheduleNotify(ctx, hints) && d.cfg.AfterNotify != nil {
-			d.cfg.AfterNotify()
+		if d.scheduleNotify(ctx, hints) && hooks.AfterNotify != nil {
+			hooks.AfterNotify()
 		}
 	}
 	d.requestPull()
@@ -153,13 +125,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.log.Error("reconcile", "err", err)
 			return
 		}
-		if d.cfg.AfterReconcile != nil {
-			d.cfg.AfterReconcile(changed)
+		if hooks.AfterReconcile != nil {
+			hooks.AfterReconcile(changed)
 		}
 		if changed {
-			// Fire-and-forget notify; independent of in-flight pull batches.
-			if d.scheduleNotify(ctx, hints) && d.cfg.AfterNotify != nil {
-				d.cfg.AfterNotify()
+			if d.scheduleNotify(ctx, hints) && hooks.AfterNotify != nil {
+				hooks.AfterNotify()
 			}
 		}
 	}
@@ -168,20 +139,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			d.log.Info("shutting down")
-			d.syncMu.Lock()
-			if err := d.idx.Save(); err != nil {
+			tx := d.lockSync()
+			if err := tx.save(); err != nil {
 				d.log.Error("save index on shutdown", "err", err)
 			}
-			d.syncMu.Unlock()
+			tx.unlock()
 			return nil
 		case <-scanTick.C:
-			// Safety-net full rescan (also used when watch is disabled).
 			doReconcile()
 		case <-needReconcile:
-			// Debounced FS events.
 			doReconcile()
 		case <-syncTick.C:
-			// Backup/catch-up peer pull; discovery runs on its own interval.
 			d.requestPull()
 		}
 	}

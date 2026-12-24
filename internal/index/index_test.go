@@ -91,7 +91,6 @@ func TestWinsLWW(t *testing.T) {
 	if index.Wins(remote, local) {
 		t.Fatal("local older should not win as remote")
 	}
-	// Same timestamp: higher hash wins (stable total order; both peers converge).
 	hi := index.Entry{Path: "f", Hash: "c", UpdatedAt: t0}
 	lo := index.Entry{Path: "f", Hash: "a", UpdatedAt: t0}
 	if !index.Wins(lo, hi) {
@@ -100,7 +99,6 @@ func TestWinsLWW(t *testing.T) {
 	if index.Wins(hi, lo) {
 		t.Fatal("lower hash must not win at equal time")
 	}
-	// Identical entries: no win.
 	if index.Wins(lo, lo) {
 		t.Fatal("identical should not win")
 	}
@@ -110,14 +108,12 @@ func TestWinsDeleteTie(t *testing.T) {
 	t0 := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	live := index.Entry{Path: "f", Hash: "abc", UpdatedAt: t0, Deleted: false}
 	tomb := index.Entry{Path: "f", UpdatedAt: t0, Deleted: true, DeletedAt: t0}
-	// At equal clock, tombstone sorts above live (prefer delete on tie).
 	if !index.Wins(live, tomb) {
 		t.Fatal("tombstone should win over live at equal time")
 	}
 	if index.Wins(tomb, live) {
 		t.Fatal("live must not win over tombstone at equal time")
 	}
-	// Newer live resurrects.
 	newerLive := index.Entry{Path: "f", Hash: "abc", UpdatedAt: t0.Add(time.Hour), Deleted: false}
 	if !index.Wins(tomb, newerLive) {
 		t.Fatal("newer live should win over older tombstone")
@@ -128,7 +124,6 @@ func TestWinsMtimeTie(t *testing.T) {
 	t0 := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	mt0 := time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC)
 	mt1 := mt0.Add(time.Hour)
-	// Same UpdatedAt, hash, mode — only ModTime differs: later mtime wins.
 	older := index.Entry{Path: "f", Hash: "abc", Mode: 0o644, ModTime: mt0, UpdatedAt: t0}
 	newer := index.Entry{Path: "f", Hash: "abc", Mode: 0o644, ModTime: mt1, UpdatedAt: t0}
 	if !index.Wins(older, newer) {
@@ -137,24 +132,19 @@ func TestWinsMtimeTie(t *testing.T) {
 	if index.Wins(newer, older) {
 		t.Fatal("earlier ModTime must not win at equal UpdatedAt")
 	}
-	// Identical including ModTime: no win.
 	if index.Wins(newer, newer) {
 		t.Fatal("identical entries including ModTime should not win")
 	}
-	// Mtime-only difference still counts as non-identical for Wins equality.
 	sameClockDiffMT := index.Entry{Path: "f", Hash: "abc", Mode: 0o644, ModTime: mt0, UpdatedAt: t0}
 	other := index.Entry{Path: "f", Hash: "abc", Mode: 0o644, ModTime: mt1, UpdatedAt: t0}
 	if sameClockDiffMT.ModTime.Equal(other.ModTime) {
 		t.Fatal("test setup")
 	}
-	// Higher UpdatedAt still beats mtime order.
 	staleMtime := index.Entry{Path: "f", Hash: "abc", Mode: 0o644, ModTime: mt1, UpdatedAt: t0}
 	freshClock := index.Entry{Path: "f", Hash: "abc", Mode: 0o644, ModTime: mt0, UpdatedAt: t0.Add(time.Minute)}
 	if !index.Wins(staleMtime, freshClock) {
 		t.Fatal("higher UpdatedAt should win even with older ModTime")
 	}
-	// Mode is ordered before ModTime at equal UpdatedAt/hash.
-	// Higher mode + earlier mtime beats lower mode + later mtime.
 	hiMode := index.Entry{Path: "f", Hash: "abc", Mode: 0o755, ModTime: mt0, UpdatedAt: t0}
 	loModeLaterMT := index.Entry{Path: "f", Hash: "abc", Mode: 0o644, ModTime: mt1, UpdatedAt: t0}
 	if !index.Wins(loModeLaterMT, hiMode) {

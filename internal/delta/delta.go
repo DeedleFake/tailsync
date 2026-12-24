@@ -1,5 +1,3 @@
-// Package delta implements rsync-style rolling checksums and block matching
-// for efficient partial file transfers.
 package delta
 
 import (
@@ -11,13 +9,10 @@ import (
 	"slices"
 )
 
-// DefaultBlockSize is used when a caller does not specify a block size.
 const DefaultBlockSize = 4096
 
-// MaxDecodeOps caps ops or blocks allocated when decoding untrusted data.
 const MaxDecodeOps = 16 << 20
 
-// MaxOutputSize caps the file size a delta may reconstruct.
 const MaxOutputSize = 64 << 20
 
 var (
@@ -25,46 +20,35 @@ var (
 	sigMagic   = []byte("TSS1")
 )
 
-// Signature describes the block layout of a basis file (the version the
-// receiver already has).
 type Signature struct {
 	BlockSize int
 	Blocks    []BlockChecksum
 }
 
-// BlockChecksum holds the weak rolling checksum and the strong checksum of
-// one block. MD5 only confirms candidate matches; the reconstructed file is
-// verified with SHA-256 before commit.
 type BlockChecksum struct {
 	Weak   uint32
 	Strong [md5.Size]byte
 }
 
-// OpKind is the kind of a delta operation.
 type OpKind byte
 
 const (
-	// OpLiteral copies raw bytes from the delta.
 	OpLiteral OpKind = iota
-	// OpCopy copies a block from the basis by block index.
 	OpCopy
 )
 
-// Op is one delta instruction: a literal run or a basis block copy.
 type Op struct {
 	Kind       OpKind
 	Data       []byte
 	BlockIndex int
 }
 
-// Delta is a sequence of ops that reconstruct a target file from a basis.
 type Delta struct {
 	BlockSize  int
 	Ops        []Op
 	OutputSize int64
 }
 
-// weakChecksum is an Adler-32-style sum, updatable with roll.
 func weakChecksum(b []byte) uint32 {
 	var a, bb uint32
 	for _, c := range b {
@@ -74,14 +58,12 @@ func weakChecksum(b []byte) uint32 {
 	return (bb << 16) | (a & 0xffff)
 }
 
-// roll slides a weak checksum over a window of n bytes by one byte.
 func roll(sum uint32, out, in byte, n int) uint32 {
 	a := (sum&0xffff - uint32(out) + uint32(in)) & 0xffff
 	b := (sum>>16 - uint32(n)*uint32(out) + a) & 0xffff
 	return (b << 16) | a
 }
 
-// Sign produces the block signature of basis.
 func Sign(basis []byte, blockSize int) *Signature {
 	if blockSize <= 0 {
 		blockSize = DefaultBlockSize
@@ -93,8 +75,6 @@ func Sign(basis []byte, blockSize int) *Signature {
 	return sig
 }
 
-// Encode computes a delta that turns the basis described by sig into target.
-// With no signature, the whole target is one literal.
 func Encode(target []byte, sig *Signature) *Delta {
 	if sig == nil || sig.BlockSize <= 0 {
 		return &Delta{
@@ -137,7 +117,6 @@ func Encode(target []byte, sig *Signature) *Delta {
 	i := 0
 	for i < len(target) {
 		if i+bs > len(target) {
-			// The final basis block is often shorter than bs.
 			rest := target[i:]
 			if bi, ok := match(weakChecksum(rest), rest); ok {
 				emit(Op{Kind: OpCopy, BlockIndex: bi})
@@ -170,8 +149,6 @@ func Encode(target []byte, sig *Signature) *Delta {
 	return d
 }
 
-// Apply reconstructs the target by applying d to basis, the full file that
-// produced the signature.
 func Apply(basis []byte, d *Delta) ([]byte, error) {
 	if d == nil {
 		return nil, fmt.Errorf("nil delta")
@@ -230,7 +207,6 @@ func MarshalDelta(d *Delta) []byte {
 	return b
 }
 
-// UnmarshalDelta decodes a delta produced by MarshalDelta.
 func UnmarshalDelta(data []byte) (*Delta, error) {
 	if len(data) < 4+4+8+4 {
 		return nil, fmt.Errorf("delta too short")
@@ -240,7 +216,6 @@ func UnmarshalDelta(data []byte) (*Delta, error) {
 	}
 	r := reader{b: data[4:]}
 	blockSize, outputSize, nOps := r.u32(), r.u64(), r.u32()
-	// Each op is at least one byte.
 	if int(nOps) > MaxDecodeOps || int(nOps) > len(r.b) {
 		return nil, fmt.Errorf("delta nOps %d exceeds limit (remaining %d)", nOps, len(r.b))
 	}
@@ -285,7 +260,6 @@ func MarshalSignature(sig *Signature) []byte {
 	return b
 }
 
-// UnmarshalSignature decodes a signature produced by MarshalSignature.
 func UnmarshalSignature(data []byte) (*Signature, error) {
 	if len(data) < 4+4+4 {
 		return nil, fmt.Errorf("signature too short")
@@ -301,14 +275,13 @@ func UnmarshalSignature(data []byte) (*Signature, error) {
 	}
 	sig := &Signature{BlockSize: int(blockSize), Blocks: make([]BlockChecksum, nBlocks)}
 	for i := range sig.Blocks {
-		r.u32() // block index; blocks are positional
+		r.u32()
 		sig.Blocks[i].Weak = r.u32()
 		copy(sig.Blocks[i].Strong[:], r.next(md5.Size))
 	}
 	return sig, nil
 }
 
-// reader decodes little-endian fields, recording the first short read.
 type reader struct {
 	b   []byte
 	err error

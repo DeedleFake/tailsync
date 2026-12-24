@@ -18,7 +18,6 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// testDaemon builds a minimal Daemon with root+index for unit tests (no listen).
 func testDaemon(t *testing.T) *Daemon {
 	t.Helper()
 	dir := t.TempDir()
@@ -43,15 +42,13 @@ func testDaemon(t *testing.T) *Daemon {
 	}
 }
 
-// simulateUnlockedContentApply mirrors applyRemote's unlock-during-pull pattern
-// for content without network: decide under lock → sleep → re-lock → commitContent.
 func simulateUnlockedContentApply(d *Daemon, re index.Entry, data []byte, delay time.Duration) (bool, error) {
-	d.syncMu.Lock()
+	tx := d.lockSync()
 	if cur, ok := d.idx.Get(re.Path); ok && !index.Wins(cur, re) {
-		d.syncMu.Unlock()
+		tx.unlock()
 		return false, nil
 	}
-	d.syncMu.Unlock()
+	tx.unlock()
 
 	if delay > 0 {
 		time.Sleep(delay)
@@ -62,9 +59,9 @@ func simulateUnlockedContentApply(d *Daemon, re index.Entry, data []byte, delay 
 		return false, peerLogical("hash mismatch in test harness")
 	}
 
-	d.syncMu.Lock()
-	defer d.syncMu.Unlock()
-	return d.commitContent(re, data, got)
+	tx = d.lockSync()
+	defer tx.unlock()
+	return tx.commitContent(re, data, got)
 }
 
 func TestDecideApply(t *testing.T) {
@@ -73,7 +70,7 @@ func TestDecideApply(t *testing.T) {
 	newer := now.Add(time.Hour)
 
 	t.Run("tombstone absent", func(t *testing.T) {
-		re := index.Entry{Path: "a", Deleted: true, UpdatedAt: now}
+		re := remoteEntry{index.Entry{Path: "a", Deleted: true, UpdatedAt: now}}
 		d := decideApply(index.Entry{}, false, re, false)
 		if d.kind != applyTombstone {
 			t.Fatalf("kind %v want tombstone", d.kind)
@@ -82,7 +79,7 @@ func TestDecideApply(t *testing.T) {
 
 	t.Run("tombstone on local tombstone", func(t *testing.T) {
 		local := index.Entry{Path: "a", Deleted: true, UpdatedAt: older}
-		re := index.Entry{Path: "a", Deleted: true, UpdatedAt: newer}
+		re := remoteEntry{index.Entry{Path: "a", Deleted: true, UpdatedAt: newer}}
 		d := decideApply(local, true, re, false)
 		if d.kind != applyTombstone {
 			t.Fatalf("kind %v want tombstone", d.kind)
@@ -91,7 +88,7 @@ func TestDecideApply(t *testing.T) {
 
 	t.Run("delete live when remote wins", func(t *testing.T) {
 		local := index.Entry{Path: "a", Hash: "x", UpdatedAt: older}
-		re := index.Entry{Path: "a", Deleted: true, UpdatedAt: newer}
+		re := remoteEntry{index.Entry{Path: "a", Deleted: true, UpdatedAt: newer}}
 		d := decideApply(local, true, re, true)
 		if d.kind != applyDeleteLive {
 			t.Fatalf("kind %v want deleteLive", d.kind)
@@ -100,7 +97,7 @@ func TestDecideApply(t *testing.T) {
 
 	t.Run("noop delete when local wins", func(t *testing.T) {
 		local := index.Entry{Path: "a", Hash: "x", UpdatedAt: newer}
-		re := index.Entry{Path: "a", Deleted: true, UpdatedAt: older}
+		re := remoteEntry{index.Entry{Path: "a", Deleted: true, UpdatedAt: older}}
 		d := decideApply(local, true, re, true)
 		if d.kind != applyNoop {
 			t.Fatalf("kind %v want noop", d.kind)
@@ -109,7 +106,7 @@ func TestDecideApply(t *testing.T) {
 
 	t.Run("same hash meta only", func(t *testing.T) {
 		local := index.Entry{Path: "a", Hash: "h", Mode: 0o644, UpdatedAt: older, ModTime: older}
-		re := index.Entry{Path: "a", Hash: "h", Mode: 0o600, UpdatedAt: newer, ModTime: newer}
+		re := remoteEntry{index.Entry{Path: "a", Hash: "h", Mode: 0o600, UpdatedAt: newer, ModTime: newer}}
 		d := decideApply(local, true, re, true)
 		if d.kind != applyMetaOnly {
 			t.Fatalf("kind %v want metaOnly", d.kind)
@@ -118,7 +115,7 @@ func TestDecideApply(t *testing.T) {
 
 	t.Run("same hash missing disk pulls content", func(t *testing.T) {
 		local := index.Entry{Path: "a", Hash: "h", Mode: 0o644, UpdatedAt: older}
-		re := index.Entry{Path: "a", Hash: "h", Mode: 0o600, UpdatedAt: newer}
+		re := remoteEntry{index.Entry{Path: "a", Hash: "h", Mode: 0o600, UpdatedAt: newer}}
 		d := decideApply(local, true, re, false)
 		if d.kind != applyContent || d.useDelta {
 			t.Fatalf("kind %v useDelta %v want content full", d.kind, d.useDelta)
@@ -127,7 +124,7 @@ func TestDecideApply(t *testing.T) {
 
 	t.Run("content with delta", func(t *testing.T) {
 		local := index.Entry{Path: "a", Hash: "old", UpdatedAt: older}
-		re := index.Entry{Path: "a", Hash: "new", UpdatedAt: newer}
+		re := remoteEntry{index.Entry{Path: "a", Hash: "new", UpdatedAt: newer}}
 		d := decideApply(local, true, re, true)
 		if d.kind != applyContent || !d.useDelta {
 			t.Fatalf("kind %v useDelta %v want content delta", d.kind, d.useDelta)
@@ -135,7 +132,7 @@ func TestDecideApply(t *testing.T) {
 	})
 
 	t.Run("content full when no local", func(t *testing.T) {
-		re := index.Entry{Path: "a", Hash: "new", UpdatedAt: newer}
+		re := remoteEntry{index.Entry{Path: "a", Hash: "new", UpdatedAt: newer}}
 		d := decideApply(index.Entry{}, false, re, false)
 		if d.kind != applyContent || d.useDelta {
 			t.Fatalf("kind %v useDelta %v want content full", d.kind, d.useDelta)
@@ -144,12 +141,82 @@ func TestDecideApply(t *testing.T) {
 
 	t.Run("noop when local wins content", func(t *testing.T) {
 		local := index.Entry{Path: "a", Hash: "local", UpdatedAt: newer}
-		re := index.Entry{Path: "a", Hash: "remote", UpdatedAt: older}
+		re := remoteEntry{index.Entry{Path: "a", Hash: "remote", UpdatedAt: older}}
 		d := decideApply(local, true, re, true)
 		if d.kind != applyNoop {
 			t.Fatalf("kind %v want noop", d.kind)
 		}
 	})
+}
+
+func TestParseRemote(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name    string
+		in      index.Entry
+		wantErr bool
+	}{
+		{"bad path", index.Entry{Path: "../escape", Hash: "h", UpdatedAt: now}, true},
+		{"live empty hash", index.Entry{Path: "a", UpdatedAt: now}, true},
+		{"tombstone empty hash", index.Entry{Path: "a", Deleted: true, UpdatedAt: now}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseRemote(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err %v wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && got.Path != tt.in.Path {
+				t.Fatalf("path %q want %q", got.Path, tt.in.Path)
+			}
+		})
+	}
+}
+
+func TestCommitContentIndexMatchesDisk(t *testing.T) {
+	d := testDaemon(t)
+	path := "p"
+	data := []byte("same-content")
+	hash := sha256Hex(data)
+	mt := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	updated := time.Now().UTC()
+
+	full := filepath.Join(d.cfg.Dir, path)
+	if err := os.WriteFile(full, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(full, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(full, mt, mt); err != nil {
+		t.Fatal(err)
+	}
+	cur := index.Entry{Path: path, Hash: hash, Size: int64(len(data)), Mode: 0o644, ModTime: mt, UpdatedAt: updated}
+	d.idx.Set(cur)
+
+	re := cur
+	re.Mode = os.ModeSetuid | 0o600
+	if !index.Wins(cur, re) {
+		t.Fatal("test setup: remote must win")
+	}
+
+	tx := d.lockSync()
+	did, err := tx.commitContent(re, data, hash)
+	tx.unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !did {
+		t.Fatal("commit should apply")
+	}
+	fi, err := d.root.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := d.idx.Get(path)
+	if e.Mode != fi.Mode().Perm() {
+		t.Fatalf("index mode %v, disk mode %v", e.Mode, fi.Mode().Perm())
+	}
 }
 
 func TestFileMode(t *testing.T) {
@@ -161,8 +228,6 @@ func TestFileMode(t *testing.T) {
 	}
 }
 
-// TestConcurrentSamePathCommitLWW races two unlock-style content applies for one
-// path: loser finishes last but must not overwrite the LWW winner on disk/index.
 func TestConcurrentSamePathCommitLWW(t *testing.T) {
 	d := testDaemon(t)
 	path := "conflict.txt"
@@ -189,7 +254,6 @@ func TestConcurrentSamePathCommitLWW(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		// Loser "pulls" longer so it re-locks after the winner commits.
 		_, _ = simulateUnlockedContentApply(d, loser, loserData, 40*time.Millisecond)
 	}()
 	go func() {
@@ -213,26 +277,23 @@ func TestConcurrentSamePathCommitLWW(t *testing.T) {
 	}
 }
 
-// TestConcurrentContentVsTombstone: winning tombstone vs late content pull.
-// Late content must not resurrect the file when the tombstone still wins LWW.
 func TestConcurrentContentVsTombstone(t *testing.T) {
 	d := testDaemon(t)
 	path := "gone.txt"
 	older := time.Now().Add(-time.Hour).UTC()
 	newer := time.Now().UTC()
 
-	// Seed a live file that a late content apply might try to replace.
 	seedData := []byte("seed")
 	seedHash := sha256Hex(seedData)
-	d.syncMu.Lock()
-	if _, err := d.commitContent(index.Entry{
+	tx := d.lockSync()
+	if _, err := tx.commitContent(index.Entry{
 		Path: path, Hash: seedHash, Size: int64(len(seedData)),
 		UpdatedAt: older, Mode: 0o644, ModTime: older,
 	}, seedData, seedHash); err != nil {
-		d.syncMu.Unlock()
+		tx.unlock()
 		t.Fatal(err)
 	}
-	d.syncMu.Unlock()
+	tx.unlock()
 
 	tomb := index.Entry{
 		Path: path, Deleted: true, UpdatedAt: newer, DeletedAt: newer,
@@ -241,7 +302,7 @@ func TestConcurrentContentVsTombstone(t *testing.T) {
 	lateHash := sha256Hex(lateData)
 	late := index.Entry{
 		Path: path, Hash: lateHash, Size: int64(len(lateData)),
-		UpdatedAt: older.Add(time.Minute), Mode: 0o644, // still loses to tomb
+		UpdatedAt: older.Add(time.Minute), Mode: 0o644,
 	}
 
 	start := make(chan struct{})
@@ -250,15 +311,14 @@ func TestConcurrentContentVsTombstone(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		// Content pull holds no lock during delay; tombstone commits first.
 		_, _ = simulateUnlockedContentApply(d, late, lateData, 40*time.Millisecond)
 	}()
 	go func() {
 		defer wg.Done()
 		<-start
-		d.syncMu.Lock()
-		defer d.syncMu.Unlock()
-		_, _ = d.execDeleteLive(tomb)
+		tx := d.lockSync()
+		defer tx.unlock()
+		_, _ = tx.deleteLive(tomb)
 	}()
 	close(start)
 	wg.Wait()
@@ -272,8 +332,6 @@ func TestConcurrentContentVsTombstone(t *testing.T) {
 	}
 }
 
-// TestPostPullLWWDropLeavesDisk: after a winner is on disk, a late loser's
-// commitContent is a no-op (no write) and disk bytes stay the winner.
 func TestPostPullLWWDropLeavesDisk(t *testing.T) {
 	d := testDaemon(t)
 	path := "stable.txt"
@@ -286,12 +344,12 @@ func TestPostPullLWWDropLeavesDisk(t *testing.T) {
 		Path: path, Hash: winHash, Size: int64(len(winnerData)),
 		UpdatedAt: newer, Mode: 0o644, ModTime: newer,
 	}
-	d.syncMu.Lock()
-	if _, err := d.commitContent(winner, winnerData, winHash); err != nil {
-		d.syncMu.Unlock()
+	tx := d.lockSync()
+	if _, err := tx.commitContent(winner, winnerData, winHash); err != nil {
+		tx.unlock()
 		t.Fatal(err)
 	}
-	d.syncMu.Unlock()
+	tx.unlock()
 
 	loserData := []byte("overwrite-me?")
 	loseHash := sha256Hex(loserData)
@@ -315,8 +373,6 @@ func TestPostPullLWWDropLeavesDisk(t *testing.T) {
 	}
 }
 
-// TestCommitContentDoesNotClobberUnindexedFile: a local file not yet in the
-// index (scan still pending) must not be overwritten by a winning remote pull.
 func TestCommitContentDoesNotClobberUnindexedFile(t *testing.T) {
 	d := testDaemon(t)
 	path := "new-local.txt"
@@ -331,9 +387,9 @@ func TestCommitContentDoesNotClobberUnindexedFile(t *testing.T) {
 		Path: path, Hash: sha256Hex(remoteData), Size: int64(len(remoteData)),
 		UpdatedAt: now, Mode: 0o644, ModTime: now,
 	}
-	d.syncMu.Lock()
-	did, err := d.commitContent(re, remoteData, re.Hash)
-	d.syncMu.Unlock()
+	tx := d.lockSync()
+	did, err := tx.commitContent(re, remoteData, re.Hash)
+	tx.unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,23 +408,21 @@ func TestCommitContentDoesNotClobberUnindexedFile(t *testing.T) {
 	}
 }
 
-// TestCommitContentDoesNotClobberUnsyncedEdit: index has a live entry but the
-// user edited the file (size drift) before scan. Remote must not overwrite.
 func TestCommitContentDoesNotClobberUnsyncedEdit(t *testing.T) {
 	d := testDaemon(t)
 	path := "edited.txt"
 	seed := []byte("seed")
 	seedHash := sha256Hex(seed)
 	older := time.Now().Add(-time.Hour).UTC()
-	d.syncMu.Lock()
-	if _, err := d.commitContent(index.Entry{
+	tx := d.lockSync()
+	if _, err := tx.commitContent(index.Entry{
 		Path: path, Hash: seedHash, Size: int64(len(seed)),
 		UpdatedAt: older, Mode: 0o644, ModTime: older,
 	}, seed, seedHash); err != nil {
-		d.syncMu.Unlock()
+		tx.unlock()
 		t.Fatal(err)
 	}
-	d.syncMu.Unlock()
+	tx.unlock()
 
 	localData := []byte("much-longer-local-edit-so-size-drifts")
 	if err := os.WriteFile(filepath.Join(d.cfg.Dir, path), localData, 0o644); err != nil {
@@ -389,9 +443,9 @@ func TestCommitContentDoesNotClobberUnsyncedEdit(t *testing.T) {
 		Path: path, Hash: sha256Hex(remoteData), Size: int64(len(remoteData)),
 		UpdatedAt: newer, Mode: 0o644, ModTime: newer,
 	}
-	d.syncMu.Lock()
-	did, err := d.commitContent(re, remoteData, re.Hash)
-	d.syncMu.Unlock()
+	tx = d.lockSync()
+	did, err := tx.commitContent(re, remoteData, re.Hash)
+	tx.unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,23 +465,21 @@ func TestCommitContentDoesNotClobberUnsyncedEdit(t *testing.T) {
 	}
 }
 
-// TestDeleteLiveDoesNotRemoveUnsyncedEdit: a winning remote tombstone must not
-// delete a local file that has drifted from the index.
 func TestDeleteLiveDoesNotRemoveUnsyncedEdit(t *testing.T) {
 	d := testDaemon(t)
 	path := "keep-me.txt"
 	seed := []byte("seed")
 	seedHash := sha256Hex(seed)
 	older := time.Now().Add(-time.Hour).UTC()
-	d.syncMu.Lock()
-	if _, err := d.commitContent(index.Entry{
+	tx := d.lockSync()
+	if _, err := tx.commitContent(index.Entry{
 		Path: path, Hash: seedHash, Size: int64(len(seed)),
 		UpdatedAt: older, Mode: 0o644, ModTime: older,
 	}, seed, seedHash); err != nil {
-		d.syncMu.Unlock()
+		tx.unlock()
 		t.Fatal(err)
 	}
-	d.syncMu.Unlock()
+	tx.unlock()
 
 	localData := []byte("edited-after-index-snapshot")
 	if err := os.WriteFile(filepath.Join(d.cfg.Dir, path), localData, 0o644); err != nil {
@@ -436,9 +488,9 @@ func TestDeleteLiveDoesNotRemoveUnsyncedEdit(t *testing.T) {
 
 	newer := time.Now().UTC()
 	tomb := index.Entry{Path: path, Deleted: true, UpdatedAt: newer, DeletedAt: newer}
-	d.syncMu.Lock()
-	did, err := d.execDeleteLive(tomb)
-	d.syncMu.Unlock()
+	tx = d.lockSync()
+	did, err := tx.deleteLive(tomb)
+	tx.unlock()
 	if err != nil {
 		t.Fatal(err)
 	}

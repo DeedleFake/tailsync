@@ -43,7 +43,6 @@ func TestDiscoveryBackoffDuration(t *testing.T) {
 }
 
 func TestDiscoverySemaphoreReleasedBeforeBackoff(t *testing.T) {
-	// Ensure concurrent dials for different addrs proceed while one is in backoff.
 	var dials atomic.Int32
 	block := make(chan struct{})
 	firstStarted := make(chan struct{})
@@ -68,7 +67,6 @@ func TestDiscoverySemaphoreReleasedBeforeBackoff(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("first dial did not start")
 	}
-	// With concurrency 1, second waits on semaphore until first releases.
 	close(block)
 
 	select {
@@ -106,7 +104,6 @@ func TestDiscoveryNeverPermanentBan(t *testing.T) {
 	for range 20 {
 		d.softFail("x:1")
 	}
-	// Parked but still has finite until; force expiry.
 	d.mu.Lock()
 	ab := d.backoff["x:1"]
 	ab.until = time.Now().Add(-time.Second)
@@ -123,7 +120,6 @@ func TestDiscoveryNeverPermanentBan(t *testing.T) {
 
 func TestDiscoveryKickNonBlocking(t *testing.T) {
 	d := testDiscovery(NewRoster(), 1, nil, nil)
-	// Kick must not block even when Run is not consuming.
 	done := make(chan struct{})
 	go func() {
 		d.Kick()
@@ -135,5 +131,21 @@ func TestDiscoveryKickNonBlocking(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Kick blocked")
+	}
+}
+
+func TestNewDiscoveryZeroConfigDials(t *testing.T) {
+	dialed := make(chan string, 1)
+	d := newDiscovery(NewRoster(), Config{
+		Candidates: func(context.Context) []string { return []string{"peer:1"} },
+	}, func(_ context.Context, addr string) error {
+		dialed <- addr
+		return nil
+	})
+	go d.Run(t.Context())
+	select {
+	case <-dialed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("discovery built from a zero Config never dialed")
 	}
 }

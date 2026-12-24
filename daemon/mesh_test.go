@@ -12,7 +12,6 @@ import (
 	"deedles.dev/tailsync/daemon"
 )
 
-// meshNode is one plain-mode daemon in a mesh fixture.
 type meshNode struct {
 	Dir, State string
 	Port       int
@@ -20,11 +19,6 @@ type meshNode struct {
 	Err        chan error
 }
 
-// startMesh launches n fully-meshed plain QUIC daemons on 127.0.0.1 and waits
-// until all OnReady callbacks fire. configure may adjust intervals/hooks per
-// node (i = 0..n-1); Port/Peers/ListenHost/NetMode/OnReady are set after
-// configure so wiring stays consistent. Uses freePorts and waitFile helpers
-// from daemon_test.go.
 func startMesh(t *testing.T, ctx context.Context, n int, configure func(i int, cfg *daemon.Config)) []meshNode {
 	t.Helper()
 	if n < 1 {
@@ -65,7 +59,6 @@ func startMesh(t *testing.T, ctx context.Context, n int, configure func(i int, c
 		if configure != nil {
 			configure(i, &cfg)
 		}
-		// Re-assert mesh wiring so configure cannot break peer topology.
 		cfg.Dir = nodes[i].Dir
 		cfg.StateDir = nodes[i].State
 		cfg.Port = nodes[i].Port
@@ -93,7 +86,6 @@ func startMesh(t *testing.T, ctx context.Context, n int, configure func(i int, c
 	return nodes
 }
 
-// pairDaemons is startMesh for two mutual peers.
 func pairDaemons(t *testing.T, ctx context.Context, configure func(i int, cfg *daemon.Config)) (a, b meshNode) {
 	t.Helper()
 	nodes := startMesh(t, ctx, 2, configure)
@@ -102,8 +94,6 @@ func pairDaemons(t *testing.T, ctx context.Context, configure func(i int, cfg *d
 
 func waitMeshReady(t *testing.T, n int, ready <-chan struct{}, nodes []meshNode) {
 	t.Helper()
-	// Fan-in daemon exits so a failed Run fails immediately (same as pre-refactor
-	// select on Err). Restore each buffered Err after reading so stopMesh can join.
 	type exit struct {
 		i   int
 		err error
@@ -115,7 +105,7 @@ func waitMeshReady(t *testing.T, n int, ready <-chan struct{}, nodes []meshNode)
 		go func(i int, errCh chan error) {
 			select {
 			case err := <-errCh:
-				errCh <- err // restore for stopMesh
+				errCh <- err
 				select {
 				case exited <- exit{i: i, err: err}:
 				case <-done:
@@ -150,7 +140,6 @@ func stopMesh(cancel context.CancelFunc, nodes ...meshNode) {
 	}
 }
 
-// TestNotifyPullDeliversFile: A writes → notify → B pulls (long SyncInterval).
 func TestNotifyPullDeliversFile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -166,9 +155,6 @@ func TestNotifyPullDeliversFile(t *testing.T) {
 	waitFile(t, filepath.Join(b.Dir, "n.txt"), "from-a", 8*time.Second, meshErrs(a, b)...)
 }
 
-// TestWriterNotBlockedByDeadPeers: reconcile finishes quickly even when a
-// configured peer is unreachable (discovery dials are background; notify needs
-// connected sessions and is a no-op without them).
 func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 	dir := t.TempDir()
 	state := t.TempDir()
@@ -182,7 +168,7 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 	var readyOnce sync.Once
 	reconciled := make(chan struct{}, 8)
 
-	d, err := daemon.New(daemon.Config{
+	cfg := daemon.Config{
 		Dir:           dir,
 		StateDir:      state,
 		Hostname:      "writer",
@@ -197,6 +183,8 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
+	}
+	cfg.SetTestHooks(daemon.TestHooks{
 		AfterReconcile: func(changed bool) {
 			if changed {
 				select {
@@ -206,6 +194,7 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 			}
 		},
 	})
+	d, err := daemon.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +214,6 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "w.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Reconcile must complete without waiting for dead peer discovery dials.
 	select {
 	case <-reconciled:
 	case err := <-errCh:
@@ -241,8 +229,6 @@ func TestWriterNotBlockedByDeadPeers(t *testing.T) {
 	<-errCh
 }
 
-// TestThreeNodeNotifyDedupe: A writes; B and C both end with the same content
-// without requiring reverse-pull. Long intervals so delivery is notify+pull.
 func TestThreeNodeNotifyDedupe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -252,7 +238,6 @@ func TestThreeNodeNotifyDedupe(t *testing.T) {
 	})
 	defer stopMesh(cancel, nodes...)
 
-	// Let bootstrap pulls settle so sessions form.
 	time.Sleep(200 * time.Millisecond)
 
 	if err := os.WriteFile(filepath.Join(nodes[0].Dir, "mesh.txt"), []byte("mesh-content"), 0o644); err != nil {
@@ -263,8 +248,6 @@ func TestThreeNodeNotifyDedupe(t *testing.T) {
 	waitFile(t, filepath.Join(nodes[2].Dir, "mesh.txt"), "mesh-content", 10*time.Second, errs...)
 }
 
-// TestStaleNotifyThenNewerFile: B eventually has the latest content after A
-// updates again (pull uses current manifest, not notify hints).
 func TestStaleNotifyThenNewerFile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -287,8 +270,6 @@ func TestStaleNotifyThenNewerFile(t *testing.T) {
 	waitFile(t, filepath.Join(b.Dir, "v.txt"), "v2-final", 8*time.Second, meshErrs(a, b)...)
 }
 
-// TestLateJoinerPullCatchUp: B starts after A already has content; interval or
-// bootstrap pull converges without permanent ban after soft-fails.
 func TestLateJoinerPullCatchUp(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -334,7 +315,6 @@ func TestLateJoinerPullCatchUp(t *testing.T) {
 		t.Fatal("A ready timeout")
 	}
 
-	// Soft-fails while B is down must not permanently ban; B joins later.
 	time.Sleep(500 * time.Millisecond)
 
 	db, err := daemon.New(daemon.Config{
@@ -362,8 +342,6 @@ func TestLateJoinerPullCatchUp(t *testing.T) {
 	<-errB
 }
 
-// TestNotifyDoesNotStorm: many rapid local writes still complete; no hang from
-// notify/pull loops (content-id dedupe + single-flight pull).
 func TestNotifyDoesNotStorm(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -381,7 +359,6 @@ func TestNotifyDoesNotStorm(t *testing.T) {
 	}
 	waitFile(t, filepath.Join(b.Dir, "s14.txt"), "x14", 15*time.Second, meshErrs(a, b)...)
 
-	// Daemons must still be healthy (not stuck in notify storm).
 	select {
 	case err := <-a.Err:
 		t.Fatalf("A exited early: %v", err)
@@ -391,8 +368,6 @@ func TestNotifyDoesNotStorm(t *testing.T) {
 	}
 }
 
-// TestMetaOnlyNotifyPull: touch (mtime-only) on A reaches B via notify→pull
-// with huge SyncIntervals (would fail if alreadyHaveAll ignored meta LWW).
 func TestMetaOnlyNotifyPull(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -459,8 +434,6 @@ func TestMetaOnlyNotifyPull(t *testing.T) {
 	}
 }
 
-// TestNotifyDuringSlowPull: local write finishes reconcile quickly while
-// discovery dials dead peers in the background — main loop must not wait.
 func TestNotifyDuringSlowPull(t *testing.T) {
 	dir := t.TempDir()
 	state := t.TempDir()
@@ -478,7 +451,7 @@ func TestNotifyDuringSlowPull(t *testing.T) {
 	var readyOnce sync.Once
 	reconciled := make(chan struct{}, 4)
 
-	d, err := daemon.New(daemon.Config{
+	cfg := daemon.Config{
 		Dir:           dir,
 		StateDir:      state,
 		Hostname:      "slow-pull",
@@ -493,6 +466,8 @@ func TestNotifyDuringSlowPull(t *testing.T) {
 		OnReady: func() {
 			readyOnce.Do(func() { close(ready) })
 		},
+	}
+	cfg.SetTestHooks(daemon.TestHooks{
 		AfterReconcile: func(changed bool) {
 			if changed {
 				select {
@@ -502,6 +477,7 @@ func TestNotifyDuringSlowPull(t *testing.T) {
 			}
 		},
 	})
+	d, err := daemon.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

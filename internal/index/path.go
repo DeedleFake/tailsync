@@ -10,16 +10,10 @@ import (
 	"strings"
 )
 
-// IsReserved reports whether a path component is reserved for tailsync
-// state. Scan skips it, and peer paths that contain it are rejected so the
-// default state directory (Dir/.tailsync) cannot be targeted.
 func IsReserved(name string) bool {
 	return name == ".tailsync" || strings.HasPrefix(name, ".tailsync-")
 }
 
-// CleanRel validates a slash-separated path relative to the sync root and
-// returns its cleaned form, for use as an index key and [os.Root] name. It
-// rejects empty, absolute, non-local, and "." paths and reserved components.
 func CleanRel(rel string) (string, error) {
 	rel = filepath.ToSlash(strings.TrimSpace(rel))
 	cleaned := path.Clean(rel)
@@ -35,8 +29,6 @@ func CleanRel(rel string) (string, error) {
 	return cleaned, nil
 }
 
-// WriteFile atomically writes data to name under root (temp file, then
-// rename), creating parent directories. mode applies to the final file.
 func WriteFile(root *os.Root, name string, data []byte, mode os.FileMode) (err error) {
 	name = path.Clean(filepath.ToSlash(name))
 	if name == "." || !filepath.IsLocal(filepath.FromSlash(name)) {
