@@ -90,10 +90,6 @@ func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
 }
 
 // mark records keys as successfully notified and clears in-flight claims.
-//
-// Called after the first successful notify for a claimed batch: marks the whole
-// claim set (not per-peer). Remaining candidates may miss this advertisement;
-// SyncInterval pull is the correctness backstop.
 func (t *notifyTracker) mark(hints []index.Entry) {
 	if len(hints) == 0 {
 		return
@@ -121,14 +117,10 @@ func (t *notifyTracker) release(hints []index.Entry) {
 	}
 }
 
-// scheduleNotify fans out best-effort notifies to connected peer sessions.
-// Does not block the caller on peer I/O (fire-and-forget). Hints may be empty
-// (wake-only). Returns true when at least one notify goroutine was scheduled.
-//
-// Content keys are claimed while a fan-out is in flight. The first successful
-// Notify marks the whole claim set as seen. If every stream fails, claims are
-// released so a later schedule can retry. Correctness does not depend on notify
-// delivery; SyncInterval pull is the backstop.
+// scheduleNotify fans out best-effort notifies to connected peer sessions
+// without blocking on peer I/O. Hints may be empty (wake-only). Returns true
+// when at least one notify goroutine was scheduled. See notifyTracker for how
+// hint keys are claimed, marked, and released.
 func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 	if ctx.Err() != nil || d.mesh == nil {
 		return false
