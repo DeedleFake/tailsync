@@ -59,13 +59,7 @@ func positive[T int | time.Duration](v, def T) T {
 	return v
 }
 
-func NewManager(cfg Config) (*Manager, error) {
-	if cfg.NodeID == "" {
-		return nil, fmt.Errorf("node id is required")
-	}
-	if cfg.Port <= 0 {
-		return nil, fmt.Errorf("port is required")
-	}
+func (cfg Config) withDefaults() Config {
 	cfg.Logger = cmp.Or(cfg.Logger, slog.Default())
 	cfg.DiscoveryConcurrency = positive(cfg.DiscoveryConcurrency, DefaultDiscoveryConcurrency)
 	cfg.DiscoveryInterval = positive(cfg.DiscoveryInterval, DefaultDiscoveryInterval)
@@ -73,6 +67,17 @@ func NewManager(cfg Config) (*Manager, error) {
 	cfg.HandshakeTimeout = positive(cfg.HandshakeTimeout, defaultHandshakeTimeout)
 	cfg.HeartbeatInterval = positive(cfg.HeartbeatInterval, 20*time.Second)
 	cfg.HeartbeatTimeout = positive(cfg.HeartbeatTimeout, 10*time.Second)
+	return cfg
+}
+
+func NewManager(cfg Config) (*Manager, error) {
+	if cfg.NodeID == "" {
+		return nil, fmt.Errorf("node id is required")
+	}
+	if cfg.Port <= 0 {
+		return nil, fmt.Errorf("port is required")
+	}
+	cfg = cfg.withDefaults()
 
 	ep, err := NewEndpoint(cfg.ServerTLS)
 	if err != nil {
@@ -223,15 +228,10 @@ func (m *Manager) dialAndInstall(ctx context.Context, target string) error {
 }
 
 func (m *Manager) installAndActivate(ctx context.Context, sess *Session) error {
-	ok, old := m.roster.Install(sess)
-	if !ok {
+	if !m.roster.Install(sess) {
 		sess.setOnClose(nil)
 		sess.Close()
 		return errAlreadyConnected
-	}
-	if old != nil {
-		old.setOnClose(nil)
-		old.Close()
 	}
 	if !m.activateIfCurrent(ctx, sess) {
 		return fmt.Errorf("session replaced during activate")

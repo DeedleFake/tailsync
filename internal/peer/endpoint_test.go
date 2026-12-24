@@ -275,3 +275,9 @@ func TestDialClosedPortFailsQuickly(t *testing.T) {
 		t.Fatalf("closed-port dial took %v", elapsed)
 	}
 }
+
+func TestNewEndpointRejectsTLSWithoutCertificate(t *testing.T) {
+	if _, err := NewEndpoint(&tls.Config{}); err == nil {
+		t.Fatal("endpoint accepted a server TLS config with no certificate")
+	}
+}

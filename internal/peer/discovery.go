@@ -38,6 +38,7 @@ type addrBackoff struct {
 }
 
 func newDiscovery(roster *Roster, cfg Config, dialPeer func(ctx context.Context, addr string) error) *Discovery {
+	cfg = cfg.withDefaults()
 	return &Discovery{
 		roster:     roster,
 		log:        cfg.Logger,

@@ -147,22 +147,22 @@ func TestActivateIfCurrentRejectsNonCurrent(t *testing.T) {
 	}
 	s1 := newSession("b", "a", "", true, nil, slog.Default(), nil)
 	s2 := newSession("b", "a", "", true, nil, slog.Default(), nil)
-	if ok, _ := r.Install(s1); !ok {
+	if !r.Install(s1) {
 		t.Fatal("install s1")
 	}
 	s1.markUnhealthy()
-	ok, old := r.Install(s2)
-	if !ok || old != s1 {
-		t.Fatalf("replace: ok=%v old=%v", ok, old)
+	if !r.Install(s2) {
+		t.Fatal("replace s1")
 	}
-	if m.activateIfCurrent(context.Background(), s1) {
+	stray := newSession("b", "a", "", true, nil, slog.Default(), nil)
+	if m.activateIfCurrent(context.Background(), stray) {
 		t.Fatal("must reject non-current session")
 	}
-	if !s1.Closed() {
+	if !stray.Closed() {
 		t.Fatal("discard should close non-current")
 	}
-	if r.Get("b") != s2 {
-		t.Fatal("s2 should remain current")
+	if r.Get("b") != s2 || s2.Closed() {
+		t.Fatal("s2 should remain current and open")
 	}
 }
 

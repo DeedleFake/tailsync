@@ -48,18 +48,23 @@ func (r *Roster) HasAddr(addr string) bool {
 	return false
 }
 
-func (r *Roster) Install(sess *Session) (ok bool, old *Session) {
+func (r *Roster) Install(sess *Session) bool {
 	if sess.nodeID == "" {
-		return false, nil
+		return false
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	cur := r.sessions[sess.nodeID]
 	if cur != nil && cur.Healthy() && !preferNewSession(sess, cur) {
-		return false, nil
+		r.mu.Unlock()
+		return false
 	}
 	r.sessions[sess.nodeID] = sess
-	return true, cur
+	r.mu.Unlock()
+	if cur != nil {
+		cur.setOnClose(nil)
+		cur.Close()
+	}
+	return true
 }
 
 func PreferredDialer(localID, remoteID string) string {

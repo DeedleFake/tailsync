@@ -133,3 +133,19 @@ func TestDiscoveryKickNonBlocking(t *testing.T) {
 		t.Fatal("Kick blocked")
 	}
 }
+
+func TestNewDiscoveryZeroConfigDials(t *testing.T) {
+	dialed := make(chan string, 1)
+	d := newDiscovery(NewRoster(), Config{
+		Candidates: func(context.Context) []string { return []string{"peer:1"} },
+	}, func(_ context.Context, addr string) error {
+		dialed <- addr
+		return nil
+	})
+	go d.Run(t.Context())
+	select {
+	case <-dialed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("discovery built from a zero Config never dialed")
+	}
+}

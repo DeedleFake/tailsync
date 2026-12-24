@@ -45,6 +45,9 @@ func NewEndpoint(serverTLS *tls.Config) (*Endpoint, error) {
 	if serverTLS == nil {
 		return nil, fmt.Errorf("nil server tls config")
 	}
+	if len(serverTLS.Certificates) == 0 && serverTLS.GetCertificate == nil && serverTLS.GetConfigForClient == nil {
+		return nil, fmt.Errorf("server tls config has no certificate")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Endpoint{
 		serverTLS: serverTLS.Clone(),
