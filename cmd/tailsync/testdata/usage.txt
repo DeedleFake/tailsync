@@ -1,0 +1,32 @@
+Usage of tailsync:
+  -authkey string
+    	Tailscale auth key for -tsnet (or set TS_AUTHKEY); unused in host mode
+  -block-size int
+    	rsync-style block size for delta transfers (0 = daemon default)
+  -dial-timeout duration
+    	timeout for outbound peer dials (0 = default 30s); caps waits on nodes not running tailsync
+  -dir string
+    	directory to synchronize (required)
+  -hostname string
+    	tsnet hostname when -tsnet (default: tailsync-<os-hostname>); ignored for protocol identity in host mode
+  -mesh-tag string
+    	when this machine is tagged, required ACL tag peers must share (e.g. tag:tailsync); must be unset when untagged; listen fails if tagged without this or if untagged with this set
+  -no-watch
+    	disable filesystem watching; rely on -scan-interval only
+  -peers string
+    	comma-separated host:port dial list; skips status discovery only (tests/overrides). On host/tsnet, Hello still requires mesh trust; use -plain to skip identity checks
+  -plain
+    	use plain QUIC on 127.0.0.1 (requires TAILSYNC_TESTING=1)
+  -port int
+    	UDP port for QUIC peer sessions on the tailnet (or localhost with -plain) (default 5960)
+  -scan-interval duration
+    	safety-net full rescan period (FS watch handles most local edits) (default 30s)
+  -state string
+    	state directory for index (and tsnet state when -tsnet); default: <dir>/.tailsync
+  -sync-interval duration
+    	backup peer pull period (local changes fan out best-effort notifies; peers pull independently) (default 45s)
+  -tsnet
+    	use embedded tsnet node (registers a separate tailnet machine) instead of host tailscaled
+  -v	verbose debug logging
+  -watch-debounce duration
+    	debounce wait after FS events before reconcile (0 = default)

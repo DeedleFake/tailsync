@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "files": {
+    "a/b.txt": {
+      "path": "a/b.txt",
+      "size": 5,
+      "mod_time": "2024-01-02T03:04:05.000000006Z",
+      "mode": 416,
+      "hash": "abc",
+      "deleted_at": "0001-01-01T00:00:00Z",
+      "updated_at": "2024-01-02T03:04:05.000000006Z"
+    },
+    "gone": {
+      "path": "gone",
+      "size": 0,
+      "mod_time": "0001-01-01T00:00:00Z",
+      "mode": 0,
+      "deleted": true,
+      "deleted_at": "2024-01-02T03:04:05.000000006Z",
+      "updated_at": "2024-01-02T03:04:05.000000006Z"
+    }
+  }
+}
