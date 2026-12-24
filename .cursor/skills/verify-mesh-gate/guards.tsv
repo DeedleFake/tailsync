@@ -1,0 +1,3 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_RefreshClearsOnError	daemon/net.go	func \(d \*Daemon\) refreshMeshGateFromSelf\([^)]*\) \(meshGate, error\) \{\s*g, err := newMeshGate\([^\n]*\n\s*if err != nil \{\s*d\.meshGate\.Store\(nil\)
+G_RefreshStores	daemon/net.go	func \(d \*Daemon\) refreshMeshGateFromSelf[\s\S]*?\}\s*d\.meshGate\.Store\(&g\)\s*return g, nil\s*\}

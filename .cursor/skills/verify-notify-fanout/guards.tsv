@@ -1,0 +1,6 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_ClaimChecksInflight	daemon/notify.go	_, inflight := t\.inflight\[k\]\s*if seen \|\| inflight \{\s*continue
+G_BatchAddBeforeGo	daemon/notify.go	batchWG\.Add\(1\)\s*d\.notifyWG\.Go\(func\(\) \{\s*defer batchWG\.Done\(\)
+G_SemAcquire	daemon/notify.go	case sem <- struct\{\}\{\}:\s*defer func\(\) \{ <-sem \}\(\)
+G_SuccessOnlyOnNil	daemon/notify.go	if err := d\.notifySession\(ctx, sess, toSend\); err != nil \{\s*d\.log\.Debug\("notify peer"[^\n]*\n\s*return\s*\}\s*anyOK\.Store\(true\)
+G_ReleaseOnFailure	daemon/notify.go	batchWG\.Wait\(\)\s*if !anyOK\.Load\(\) \{\s*claim\.release\(\)

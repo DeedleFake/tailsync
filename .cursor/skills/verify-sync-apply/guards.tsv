@@ -1,0 +1,7 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_ApplyChecksCtx	daemon/apply.go	tx := d\.lockSync\(\)\s*if err := ctx\.Err\(\); err != nil \{\s*tx\.unlock\(\)\s*return false, err
+G_CommitChecksCtx	daemon/apply.go	tx = d\.lockSync\(\)\s*defer tx\.unlock\(\)\s*if err := ctx\.Err\(\); err != nil \{\s*return false, err\s*\}\s*return tx\.commitContent
+G_CommitRechecksWins	daemon/apply.go	func \(tx syncTxn\) commitContent\([^)]*\) \(bool, error\) \{\s*d := tx\.d\s*cur, ok := d\.idx\.Get\(re\.Path\)\s*if ok && !index\.Wins\(cur, re\) \{\s*return false, nil
+G_CommitChecksDisk	daemon/apply.go	if unsynced \{\s*d\.log\.Info\("skip content commit
+G_DeleteChecksDisk	daemon/apply.go	if unsynced \{\s*d\.log\.Info\("skip peer delete
+G_HashCheck	daemon/apply.go	got := hex\.EncodeToString\(sum\[:\]\)\s*if got == remote\.Hash \{\s*return data, got, nil

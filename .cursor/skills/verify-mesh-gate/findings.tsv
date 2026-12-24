@@ -1,0 +1,3 @@
+# RULE	summary
+NoStaleOverwrite	meshGateForHello and refreshMeshGateFromSelf each read a status and Store a gate later; the slower one replaces a gate built from a newer status (until the next discovery tick)
+EventuallyFreshStatic	with -peers, listPeers never runs, so the gate cached by the first Hello is never refreshed after the local identity changes

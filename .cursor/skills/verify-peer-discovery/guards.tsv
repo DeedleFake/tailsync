@@ -1,0 +1,5 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_InflightCheck	internal/peer/discovery.go	func \(d \*Discovery\) tryBeginDial\(addr string\) bool \{\s*d\.mu\.Lock\(\)\s*defer d\.mu\.Unlock\(\)\s*if _, ok := d\.inflight\[addr\]; ok \{\s*return false\s*\}
+G_SemAcquire	internal/peer/discovery.go	select \{\s*case d\.sem <- struct\{\}\{\}:\s*case <-ctx\.Done\(\):\s*return\s*\}
+G_DeferEndDial	internal/peer/discovery.go	wg\.Go\(func\(\) \{\s*defer d\.endDial\(addr\)
+G_KickBuffered	internal/peer/discovery.go	kick:\s+make\(chan struct\{\}, 1\)

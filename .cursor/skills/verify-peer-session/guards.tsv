@@ -1,0 +1,4 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_SpawnChecksClosed	internal/peer/session.go	func \(s \*Session\) spawnStreamHandler\([^)]*\) \{\s*s\.mu\.Lock\(\)\s*defer s\.mu\.Unlock\(\)\s*if s\.closed\.Load\(\) \{\s*_ = conn\.Close\(\)\s*return\s*\}
+G_RemoveIfCurrent	internal/peer/roster.go	func \(r \*Roster\) RemoveIfCurrent\(sess \*Session\) bool \{\s*r\.mu\.Lock\(\)\s*defer r\.mu\.Unlock\(\)\s*if r\.sessions\[sess\.nodeID\] == sess \{
+G_ActivateChecksCtx	internal/peer/manager.go	if runCtx\.Err\(\) != nil \|\| sess\.Closed\(\) \{\s*m\.discardSession\(sess\)

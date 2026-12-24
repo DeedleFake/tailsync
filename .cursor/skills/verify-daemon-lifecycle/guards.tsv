@@ -1,0 +1,6 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_SignalBuffered	daemon/run.go	func newSignal\(\) signal \{\s*return make\(chan struct\{\}, 1\)
+G_SignalNonBlocking	daemon/run.go	func \(s signal\) request\(\) \{\s*select \{\s*case s <- struct\{\}\{\}:\s*default:
+G_CloseMeshBeforeStreamWait	daemon/run.go	d\.closeMesh\(\)\s*d\.streamWG\.Wait\(\)
+G_PullWaitBeforeNotifyWait	daemon/run.go	d\.pullWG\.Wait\(\)\s*d\.notifyWG\.Wait\(\)
+G_RootCloseLast	daemon/run.go	d\.\w+WG\.Wait\(\)\s*d\.closeNetworkBackend\(\)\s*_ = root\.Close\(\)

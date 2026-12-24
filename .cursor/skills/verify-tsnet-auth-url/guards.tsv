@@ -1,0 +1,4 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_Dedup	daemon/auth.go	t\.mu\.Lock\(\)\s*if url == t\.lastURL \{\s*t\.mu\.Unlock\(\)\s*return
+G_WaitBus	daemon/auth.go	defer func\(\) \{\s*busCancel\(\)\s*<-busDone\s*\}\(\)
+G_WaitWatch	daemon/net.go	stopAuthWatch = func\(\) \{\s*cancel\(\)\s*<-watchDone\s*\}

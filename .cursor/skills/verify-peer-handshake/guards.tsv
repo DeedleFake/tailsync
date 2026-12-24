@@ -1,0 +1,2 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_InstallPrefers	internal/peer/roster.go	if cur != nil && cur\.Healthy\(\) && !preferNewSession\(sess, cur\) \{
