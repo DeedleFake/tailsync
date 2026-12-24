@@ -42,16 +42,6 @@ func (t *authURLTracker) observe(url string) {
 	}
 }
 
-// last returns the most recently observed URL (for tests).
-func (t *authURLTracker) last() string {
-	if t == nil {
-		return ""
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.lastURL
-}
-
 // authURLFromNotify extracts a browser login URL from an IPN bus notification.
 // Prefers BrowseToURL (structured “open browser now”), then InitialStatus.AuthURL.
 func authURLFromNotify(n ipn.Notify) string {
@@ -66,14 +56,6 @@ func authURLFromNotify(n ipn.Notify) string {
 		}
 	}
 	return ""
-}
-
-// authURLFromStatus returns Status.AuthURL when set.
-func authURLFromStatus(st *ipnstate.Status) string {
-	if st == nil {
-		return ""
-	}
-	return st.AuthURL
 }
 
 // backendRunning reports whether status indicates the node is Running.

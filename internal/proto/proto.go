@@ -77,7 +77,7 @@ type Header struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	Deleted   bool      `json:"deleted,omitempty"`
 	// Manifest entries (for TypeManifest).
-	Entries []index.ManifestEntry `json:"entries,omitempty"`
+	Entries []index.Entry `json:"entries,omitempty"`
 	// BlockSize for signatures / deltas.
 	BlockSize int `json:"block_size,omitempty"`
 }
@@ -186,7 +186,7 @@ func NewAlreadyConnected(nodeID string, port int) Message {
 }
 
 // NewManifest builds a manifest message from index entries.
-func NewManifest(entries []index.ManifestEntry) Message {
+func NewManifest(entries []index.Entry) Message {
 	return Message{Header: Header{
 		Type:    TypeManifest,
 		Entries: entries,
@@ -266,7 +266,7 @@ func NewSyncDone() Message {
 // Hints are not authoritative; the receiver must pull a manifest to apply state.
 // On a persistent session stream, nodeID/port/version are optional (connection
 // Hello already identified the peer); they may still be set for logging.
-func NewNotify(nodeID string, port int, hints []index.ManifestEntry) Message {
+func NewNotify(nodeID string, port int, hints []index.Entry) Message {
 	return Message{Header: Header{
 		Type:    TypeNotify,
 		NodeID:  nodeID,

@@ -34,13 +34,6 @@ func TestIsTransportErr(t *testing.T) {
 	}
 }
 
-func TestUnexpectedMsgType(t *testing.T) {
-	err := fmt.Errorf("%w %q", errUnexpectedMsgType, "sig_req")
-	if !errors.Is(err, errUnexpectedMsgType) {
-		t.Fatal("want errors.Is unexpected message type")
-	}
-}
-
 func TestInvalidateSessionOnTransport(t *testing.T) {
 	d := &Daemon{}
 

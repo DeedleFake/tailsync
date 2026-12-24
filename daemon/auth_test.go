@@ -35,23 +35,6 @@ func TestAuthURLTrackerDedup(t *testing.T) {
 	if got[0] != "https://login.tailscale.com/a/one" || got[1] != "https://login.tailscale.com/a/two" {
 		t.Fatalf("got %v", got)
 	}
-	if tr.last() != "https://login.tailscale.com/a/two" {
-		t.Fatalf("last: %q", tr.last())
-	}
-}
-
-func TestAuthURLTrackerNilSafe(t *testing.T) {
-	t.Parallel()
-	var tr *authURLTracker
-	tr.observe("https://example.com") // no panic
-	if tr.last() != "" {
-		t.Fatal("nil tracker last")
-	}
-	tr = newAuthURLTracker(nil)
-	tr.observe("https://example.com") // no panic, records last
-	if tr.last() != "https://example.com" {
-		t.Fatalf("last: %q", tr.last())
-	}
 }
 
 func TestAuthURLFromNotify(t *testing.T) {
@@ -72,19 +55,6 @@ func TestAuthURLFromNotify(t *testing.T) {
 	// Non-empty BrowseToURL wins over InitialStatus.
 	if got := authURLFromNotify(ipn.Notify{BrowseToURL: &browse, InitialStatus: st}); got != browse {
 		t.Fatalf("browse preferred: %q", got)
-	}
-}
-
-func TestAuthURLFromStatus(t *testing.T) {
-	t.Parallel()
-	if got := authURLFromStatus(nil); got != "" {
-		t.Fatalf("nil: %q", got)
-	}
-	if got := authURLFromStatus(&ipnstate.Status{}); got != "" {
-		t.Fatalf("empty: %q", got)
-	}
-	if got := authURLFromStatus(&ipnstate.Status{AuthURL: "https://login.example/x"}); got != "https://login.example/x" {
-		t.Fatalf("got %q", got)
 	}
 }
 

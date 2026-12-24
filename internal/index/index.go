@@ -17,9 +17,6 @@ import (
 // Version is the on-disk schema version.
 const Version = 1
 
-// DefaultTombstoneTTL is how long deletion tombstones are retained before GC.
-const DefaultTombstoneTTL = 30 * 24 * time.Hour
-
 // Entry describes a known file (or a deletion tombstone).
 type Entry struct {
 	// Path is relative to the sync root, using forward slashes.
@@ -107,20 +104,6 @@ func Load(path string) (*Index, error) {
 	}, nil
 }
 
-// Path returns the on-disk path for this index (may be empty).
-func (idx *Index) Path() string {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	return idx.path
-}
-
-// SetPath binds the index to an on-disk location for Save.
-func (idx *Index) SetPath(path string) {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	idx.path = path
-}
-
 // Save writes the index atomically (temp file + rename).
 // The mutex is held only while snapshotting; disk I/O runs unlocked.
 func (idx *Index) Save() error {
@@ -184,13 +167,6 @@ func (idx *Index) SetIfWins(remote Entry) bool {
 	return true
 }
 
-// Delete removes an entry entirely (not a tombstone). Prefer MarkDeleted.
-func (idx *Index) Delete(path string) {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	delete(idx.files, path)
-}
-
 // MarkDeleted records a tombstone for path.
 func (idx *Index) MarkDeleted(path string, at time.Time) Entry {
 	idx.mu.Lock()
@@ -217,34 +193,11 @@ func (idx *Index) All() map[string]Entry {
 	return out
 }
 
-// Live returns non-deleted entries only.
-func (idx *Index) Live() map[string]Entry {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	out := make(map[string]Entry)
-	for k, v := range idx.files {
-		if !v.Deleted {
-			out[k] = v
-		}
-	}
-	return out
-}
-
 // Len returns the number of entries including tombstones.
 func (idx *Index) Len() int {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	return len(idx.files)
-}
-
-// Clone returns a deep copy of the index (no path binding).
-func (idx *Index) Clone() *Index {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	c := New()
-	c.version = idx.version
-	maps.Copy(c.files, idx.files)
-	return c
 }
 
 // GCTombstones removes deleted entries whose DeletedAt is older than ttl
@@ -279,15 +232,11 @@ func (idx *Index) GCTombstones(now time.Time, ttl time.Duration) int {
 	return n
 }
 
-// ManifestEntry is the wire/peer view of an index entry. It is a type alias of
-// Entry so JSON field names stay identical on the wire.
-type ManifestEntry = Entry
-
 // Manifest returns all entries as a list suitable for peer exchange.
-func (idx *Index) Manifest() []ManifestEntry {
+func (idx *Index) Manifest() []Entry {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	out := make([]ManifestEntry, 0, len(idx.files))
+	out := make([]Entry, 0, len(idx.files))
 	for _, e := range idx.files {
 		out = append(out, e)
 	}
@@ -347,9 +296,4 @@ func compareEntries(a, b Entry) int {
 		return -1
 	}
 	return 0
-}
-
-// EntryFromManifest converts a ManifestEntry to Entry (identity; kept for call sites).
-func EntryFromManifest(m ManifestEntry) Entry {
-	return m
 }

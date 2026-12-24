@@ -10,7 +10,7 @@ import (
 
 // TestRootConfinesSymlinkEscape verifies that a symlink under the sync tree
 // pointing outside cannot be used to read or write outside via Root I/O
-// (defense-in-depth beyond relPath string checks).
+// (defense-in-depth beyond pathutil.CleanRel string checks).
 func TestRootConfinesSymlinkEscape(t *testing.T) {
 	base := t.TempDir()
 	syncDir := filepath.Join(base, "sync")
@@ -81,11 +81,6 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 		}
 	}
 
-	// relPath still rejects ".." escapes at the string layer.
-	d := &Daemon{cfg: Config{Dir: syncDir}, root: root}
-	if _, err := d.relPath("../outside/secret.txt"); err == nil {
-		t.Fatal("relPath should reject parent escape")
-	}
 }
 
 // TestRootConfinesDirSymlinkEscape covers an intermediate directory symlink

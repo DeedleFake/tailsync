@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -22,7 +21,6 @@ import (
 	"tailscale.com/types/views"
 
 	"deedles.dev/tailsync/internal/delta"
-	"deedles.dev/tailsync/internal/index"
 	"deedles.dev/tailsync/internal/peer"
 )
 
@@ -807,9 +805,6 @@ func TestDialClosedPortFailsQuickly(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("closed-port dial took %v", elapsed)
 	}
-	if !isDialSoftFail(fmt.Errorf("%w: %w", errDial, err)) {
-		t.Fatalf("expected soft fail for closed-port dial: %v", err)
-	}
 }
 
 func TestNewAppliesDefaultDialTimeout(t *testing.T) {
@@ -899,42 +894,6 @@ func TestNewAppliesDefaultTombstoneTTL(t *testing.T) {
 	}
 	if d.cfg.TombstoneTTL != DefaultTombstoneTTL {
 		t.Fatalf("TombstoneTTL=%v want %v", d.cfg.TombstoneTTL, DefaultTombstoneTTL)
-	}
-	if DefaultTombstoneTTL != index.DefaultTombstoneTTL {
-		t.Fatalf("daemon.DefaultTombstoneTTL=%v != index.DefaultTombstoneTTL=%v", DefaultTombstoneTTL, index.DefaultTombstoneTTL)
-	}
-}
-
-func TestIsDialSoftFail(t *testing.T) {
-	dialWrap := func(err error) error {
-		return fmt.Errorf("%w: %w", errDial, err)
-	}
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "nil", err: nil, want: false},
-		{name: "dial timeout", err: dialWrap(context.DeadlineExceeded), want: true},
-		{name: "dial os deadline", err: dialWrap(os.ErrDeadlineExceeded), want: true},
-		{name: "dial refused", err: dialWrap(syscall.ECONNREFUSED), want: true},
-		{name: "dial host unreach", err: dialWrap(syscall.EHOSTUNREACH), want: true},
-		{name: "dial net unreach", err: dialWrap(syscall.ENETUNREACH), want: true},
-		{name: "dial conn aborted", err: dialWrap(syscall.ECONNABORTED), want: true},
-		{name: "dial conn reset", err: dialWrap(syscall.ECONNRESET), want: true},
-		{name: "dial canceled", err: dialWrap(context.Canceled), want: false},
-		{name: "mid-session deadline", err: fmt.Errorf("hello response: %w", context.DeadlineExceeded), want: false},
-		{name: "mid-session refused", err: fmt.Errorf("hello response: %w", syscall.ECONNREFUSED), want: false},
-		{name: "plain timeout without dial", err: context.DeadlineExceeded, want: false},
-		{name: "plain refused without dial", err: syscall.ECONNREFUSED, want: false},
-		{name: "other dial error", err: dialWrap(fmt.Errorf("weird")), want: false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isDialSoftFail(tc.err); got != tc.want {
-				t.Fatalf("isDialSoftFail(%v)=%v want %v", tc.err, got, tc.want)
-			}
-		})
 	}
 }
 

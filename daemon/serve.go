@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,13 +9,10 @@ import (
 
 	"deedles.dev/tailsync/internal/delta"
 	"deedles.dev/tailsync/internal/index"
+	"deedles.dev/tailsync/internal/pathutil"
 	"deedles.dev/tailsync/internal/peer"
 	"deedles.dev/tailsync/internal/proto"
 )
-
-// errUnexpectedMsgType is returned for protocol message types this node does not
-// handle. It is fatal for the stream (confused peer).
-var errUnexpectedMsgType = errors.New("unexpected message type")
 
 func (d *Daemon) setConnDeadline(conn net.Conn, ctx context.Context) {
 	deadline := time.Now().Add(5 * time.Minute)
@@ -114,8 +110,6 @@ func (d *Daemon) serveMsg(ctx context.Context, conn net.Conn, msg proto.Message)
 		return err
 	}
 	switch msg.Header.Type {
-	case proto.TypePing:
-		return proto.Encode(conn, proto.NewPong())
 	case proto.TypeManifestReq:
 		return proto.Encode(conn, proto.NewManifest(d.idx.Manifest()))
 	case proto.TypeFileReq:
@@ -123,7 +117,7 @@ func (d *Daemon) serveMsg(ctx context.Context, conn net.Conn, msg proto.Message)
 	case proto.TypeDeltaReq:
 		return d.serveDelta(ctx, conn, msg.Header.Path, msg.Header.Hash, msg.Header.BlockSize, msg.Payload)
 	default:
-		return fmt.Errorf("%w %q", errUnexpectedMsgType, msg.Header.Type)
+		return fmt.Errorf("unexpected message type %q", msg.Header.Type)
 	}
 }
 
@@ -155,7 +149,7 @@ func (d *Daemon) readFileLimited(rel string) ([]byte, os.FileInfo, error) {
 // last scan, so clients fail fast instead of transferring stale bytes.
 // The returned path is the cleaned relative form used for Root I/O.
 func (d *Daemon) serveEntry(ctx context.Context, rel string) (index.Entry, string, error) {
-	rel, err := d.relPath(rel)
+	rel, err := pathutil.CleanRel(rel)
 	if err != nil {
 		return index.Entry{}, "", err
 	}

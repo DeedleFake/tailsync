@@ -80,29 +80,10 @@ func (t *notifyTracker) freeLocked(k contentKey, now time.Time) bool {
 	return true
 }
 
-// pending is test-only: returns hints not yet confirmed and not currently
-// claimed (read-only; does not claim). Production paths use claim only.
-func (t *notifyTracker) pending(hints []index.ManifestEntry) []index.ManifestEntry {
-	if t == nil {
-		return hints
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := time.Now()
-	t.gcLocked(now)
-	var out []index.ManifestEntry
-	for _, h := range hints {
-		if t.freeLocked(contentKeyFrom(h), now) {
-			out = append(out, h)
-		}
-	}
-	return out
-}
-
 // claim returns hints that are neither seen nor already in-flight, and marks
 // them in-flight so a concurrent scheduleNotify cannot double-fan-out the same
 // keys. Caller must confirm (mark) or release after the batch finishes.
-func (t *notifyTracker) claim(hints []index.ManifestEntry) []index.ManifestEntry {
+func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
 	if t == nil {
 		return hints
 	}
@@ -110,7 +91,7 @@ func (t *notifyTracker) claim(hints []index.ManifestEntry) []index.ManifestEntry
 	defer t.mu.Unlock()
 	now := time.Now()
 	t.gcLocked(now)
-	var out []index.ManifestEntry
+	var out []index.Entry
 	for _, h := range hints {
 		k := contentKeyFrom(h)
 		if !t.freeLocked(k, now) {
@@ -127,7 +108,7 @@ func (t *notifyTracker) claim(hints []index.ManifestEntry) []index.ManifestEntry
 // Called after the first successful notify for a claimed batch: marks the whole
 // claim set (not per-peer). Remaining candidates may miss this advertisement;
 // SyncInterval pull is the correctness backstop.
-func (t *notifyTracker) mark(hints []index.ManifestEntry) {
+func (t *notifyTracker) mark(hints []index.Entry) {
 	if t == nil || len(hints) == 0 {
 		return
 	}
@@ -143,7 +124,7 @@ func (t *notifyTracker) mark(hints []index.ManifestEntry) {
 }
 
 // release drops in-flight claims without marking seen (batch had no success).
-func (t *notifyTracker) release(hints []index.ManifestEntry) {
+func (t *notifyTracker) release(hints []index.Entry) {
 	if t == nil || len(hints) == 0 {
 		return
 	}
@@ -162,7 +143,7 @@ func (t *notifyTracker) release(hints []index.ManifestEntry) {
 // Notify marks the whole claim set as seen. If every stream fails, claims are
 // released so a later schedule can retry. Correctness does not depend on notify
 // delivery; SyncInterval pull is the backstop.
-func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.ManifestEntry) bool {
+func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 	if ctx.Err() != nil || d.mesh == nil {
 		return false
 	}
@@ -182,7 +163,7 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.ManifestEntry
 		return false
 	}
 
-	var toSend []index.ManifestEntry
+	var toSend []index.Entry
 	if len(hints) > 0 {
 		toSend = d.notifySeen.claim(hints)
 		// When all keys already confirmed or in-flight, skip to avoid storms.
@@ -237,7 +218,7 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.ManifestEntry
 // OpenStream hard failures Invalidate inside peer.Session; mid-stream Encode
 // failures Invalidate here so a half-dead session is not left until heartbeat.
 // Soft open/timeout (15s) remains non-fatal for the session.
-func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []index.ManifestEntry) error {
+func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []index.Entry) error {
 	if sess == nil || sess.Closed() {
 		return net.ErrClosed
 	}
@@ -268,7 +249,7 @@ func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []
 // onNotify handles an inbound TypeNotify: content-dedupe, schedule a pull.
 // Never commits index state from notify hints. Session membership is owned by
 // the peer roster (the sender is already connected).
-func (d *Daemon) onNotify(remoteNode string, hints []index.ManifestEntry) {
+func (d *Daemon) onNotify(remoteNode string, hints []index.Entry) {
 	// If no hinted version would win LWW (including meta-only UpdatedAt/mode/mtime),
 	// ignore (no pull, no re-notify).
 	if len(hints) > 0 && d.alreadyHaveAll(hints) {
@@ -283,7 +264,7 @@ func (d *Daemon) onNotify(remoteNode string, hints []index.ManifestEntry) {
 // alreadyHaveAll reports whether every hint is fully covered by the local index
 // under the same LWW total order used by apply: if any remote hint would win
 // (content, tombstone, or meta-only), a pull is still needed.
-func (d *Daemon) alreadyHaveAll(hints []index.ManifestEntry) bool {
+func (d *Daemon) alreadyHaveAll(hints []index.Entry) bool {
 	for _, h := range hints {
 		local, ok := d.idx.Get(h.Path)
 		if !ok {

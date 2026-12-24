@@ -13,8 +13,10 @@ func TestLoadSaveRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "index.json")
 
-	idx := index.New()
-	idx.SetPath(path)
+	idx, err := index.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
 	idx.Set(index.Entry{
 		Path:      "foo/bar.txt",
@@ -53,8 +55,11 @@ func TestLoadMissingCreatesEmpty(t *testing.T) {
 	if idx.Len() != 0 {
 		t.Fatalf("len=%d", idx.Len())
 	}
-	if idx.Path() != path {
-		t.Fatalf("path=%q", idx.Path())
+	if err := idx.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("save after missing load: %v", err)
 	}
 }
 
@@ -72,10 +77,6 @@ func TestMarkDeleted(t *testing.T) {
 	e, ok := idx.Get("a")
 	if !ok || !e.Deleted {
 		t.Fatal("expected tombstone in index")
-	}
-	live := idx.Live()
-	if _, ok := live["a"]; ok {
-		t.Fatal("live should omit deleted")
 	}
 }
 
@@ -204,8 +205,10 @@ func TestGCTombstones(t *testing.T) {
 func TestSaveAtomic(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "index.json")
-	idx := index.New()
-	idx.SetPath(path)
+	idx, err := index.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	idx.Set(index.Entry{Path: "x", Hash: "1", UpdatedAt: time.Now()})
 	if err := idx.Save(); err != nil {
 		t.Fatal(err)

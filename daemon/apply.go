@@ -10,12 +10,12 @@ import (
 	"net"
 	"os"
 	"sync"
-	"syscall"
 	"time"
 
 	"deedles.dev/tailsync/internal/atomicfile"
 	"deedles.dev/tailsync/internal/delta"
 	"deedles.dev/tailsync/internal/index"
+	"deedles.dev/tailsync/internal/pathutil"
 	"deedles.dev/tailsync/internal/peer"
 	"deedles.dev/tailsync/internal/proto"
 )
@@ -145,7 +145,7 @@ func (d *Daemon) pullFromSession(ctx context.Context, sess *peer.Session) error 
 	}
 
 	changed := false
-	var acquired []index.ManifestEntry
+	var acquired []index.Entry
 	var transportErr error
 	for _, remote := range entries {
 		if err := ctx.Err(); err != nil {
@@ -207,7 +207,7 @@ func (d *Daemon) invalidateSessionOnTransport(sess *peer.Session, err error) {
 	d.invalidateSessionOnHardIO(sess, err)
 }
 
-func (d *Daemon) fetchManifest(ctx context.Context, sess *peer.Session) ([]index.ManifestEntry, error) {
+func (d *Daemon) fetchManifest(ctx context.Context, sess *peer.Session) ([]index.Entry, error) {
 	conn, err := sess.OpenStream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("open manifest stream: %w", err)
@@ -236,13 +236,13 @@ func (d *Daemon) fetchManifest(ctx context.Context, sess *peer.Session) ([]index
 // re-check LWW, then atomic write + index commit. Other peer applies may run
 // during the unlocked pull; commits re-take syncMu. Reconcile may run on the
 // main loop concurrently with pull (serialized with apply commits via syncMu).
-func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote index.ManifestEntry) (bool, error) {
-	rel, err := d.relPath(remote.Path)
+func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote index.Entry) (bool, error) {
+	rel, err := pathutil.CleanRel(remote.Path)
 	if err != nil {
 		return false, fmt.Errorf("reject path: %w", err)
 	}
 	remote.Path = rel
-	re := index.EntryFromManifest(remote)
+	re := remote
 
 	if !remote.Deleted && remote.Hash == "" {
 		return false, peerLogical(fmt.Sprintf("live entry %q missing content hash", remote.Path))
@@ -317,7 +317,7 @@ func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote ind
 // pullAndVerify fetches remote bytes (delta and/or full) and returns data whose
 // SHA-256 matches remote.Hash. On delta success with a hash mismatch (e.g. basis
 // raced with another commit), retries a full pull once before failing.
-func (d *Daemon) pullAndVerify(ctx context.Context, sess *peer.Session, remote index.ManifestEntry, useDelta bool) ([]byte, string, error) {
+func (d *Daemon) pullAndVerify(ctx context.Context, sess *peer.Session, remote index.Entry, useDelta bool) ([]byte, string, error) {
 	data, err := d.pullContent(ctx, sess, remote, useDelta)
 	if err != nil {
 		return nil, "", err
@@ -491,44 +491,8 @@ func (d *Daemon) commitContent(re index.Entry, data []byte, got string) (bool, e
 	return true, nil
 }
 
-// errDial aliases peer.ErrDial for tests and soft-fail classification.
-var errDial = peer.ErrDial
-
-// isDialSoftFail reports dial-phase failures that are expected when discovery
-// includes nodes not running tailsync (timeout, refused, unreachable).
-func isDialSoftFail(err error) bool {
-	if err == nil || !errors.Is(err, errDial) {
-		return false
-	}
-	return isSoftDialNetworkErr(err)
-}
-
-func isSoftDialNetworkErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	if errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EHOSTUNREACH) ||
-		errors.Is(err, syscall.ENETUNREACH) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		return true
-	}
-	return false
-}
-
 // pullContent fetches remote bytes without holding syncMu (one stream per file).
-func (d *Daemon) pullContent(ctx context.Context, sess *peer.Session, remote index.ManifestEntry, useDelta bool) ([]byte, error) {
+func (d *Daemon) pullContent(ctx context.Context, sess *peer.Session, remote index.Entry, useDelta bool) ([]byte, error) {
 	if useDelta {
 		data, err := d.pullDelta(ctx, sess, remote)
 		if err != nil {
@@ -646,7 +610,7 @@ func (d *Daemon) maybeSaveLocked() {
 	}
 }
 
-func (d *Daemon) pullFull(ctx context.Context, sess *peer.Session, remote index.ManifestEntry) ([]byte, error) {
+func (d *Daemon) pullFull(ctx context.Context, sess *peer.Session, remote index.Entry) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -678,7 +642,7 @@ func (d *Daemon) pullFull(ctx context.Context, sess *peer.Session, remote index.
 	return msg.Payload, nil
 }
 
-func (d *Daemon) pullDelta(ctx context.Context, sess *peer.Session, remote index.ManifestEntry) ([]byte, error) {
+func (d *Daemon) pullDelta(ctx context.Context, sess *peer.Session, remote index.Entry) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
