@@ -1,4 +1,4 @@
-package scan_test
+package index_test
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"deedles.dev/tailsync/internal/index"
-	"deedles.dev/tailsync/internal/scan"
 )
 
 func writeFile(t *testing.T, root, rel, content string) {
@@ -39,23 +38,23 @@ func TestScanDetectsAddModifyDelete(t *testing.T) {
 	writeFile(t, root, "change.txt", "v1")
 
 	fixed := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)
-	opts := &scan.Options{Now: func() time.Time { return fixed }}
+	now := fixed
 
 	idx := index.New()
 	// Empty index: all files are adds.
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, opts)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Changes) != 3 {
-		t.Fatalf("want 3 adds, got %d: %+v", len(res.Changes), res.Changes)
+	if len(res) != 3 {
+		t.Fatalf("want 3 adds, got %d: %+v", len(res), res)
 	}
-	for _, c := range res.Changes {
-		if c.Kind != scan.Added {
-			t.Fatalf("want Added, got %v for %s", c.Kind, c.Path)
+	for _, c := range res {
+		if c.Kind != index.Added {
+			t.Fatalf("want Added, got %v for %s", c.Kind, c.Entry.Path)
 		}
 	}
-	scan.Apply(idx, res)
+	idx.Apply(res)
 
 	// Modify change.txt and delete gone.txt on disk.
 	writeFile(t, root, "change.txt", "v2-longer")
@@ -66,30 +65,30 @@ func TestScanDetectsAddModifyDelete(t *testing.T) {
 	writeFile(t, root, "new.txt", "new")
 
 	later := fixed.Add(time.Hour)
-	opts.Now = func() time.Time { return later }
-	res2, err := scan.Scan(context.Background(), openRoot(t, root), idx, opts)
+	now = later
+	res2, err := idx.Scan(context.Background(), openRoot(t, root), now)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	kinds := map[string]scan.ChangeKind{}
-	for _, c := range res2.Changes {
-		kinds[c.Path] = c.Kind
+	kinds := map[string]index.ChangeKind{}
+	for _, c := range res2 {
+		kinds[c.Entry.Path] = c.Kind
 	}
-	if kinds["change.txt"] != scan.Modified {
+	if kinds["change.txt"] != index.Modified {
 		t.Fatalf("change.txt: %v", kinds["change.txt"])
 	}
-	if kinds["gone.txt"] != scan.Deleted {
+	if kinds["gone.txt"] != index.Deleted {
 		t.Fatalf("gone.txt: %v (offline deletion)", kinds["gone.txt"])
 	}
-	if kinds["new.txt"] != scan.Added {
+	if kinds["new.txt"] != index.Added {
 		t.Fatalf("new.txt: %v", kinds["new.txt"])
 	}
 	if _, ok := kinds["keep.txt"]; ok {
 		t.Fatal("keep.txt should be unchanged")
 	}
 
-	scan.Apply(idx, res2)
+	idx.Apply(res2)
 	e, ok := idx.Get("gone.txt")
 	if !ok || !e.Deleted {
 		t.Fatalf("tombstone missing: %+v", e)
@@ -111,15 +110,15 @@ func TestOfflineDeletionOnlyInIndex(t *testing.T) {
 		UpdatedAt: time.Now().Add(-time.Hour),
 	})
 
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Changes) != 1 {
-		t.Fatalf("changes: %+v", res.Changes)
+	if len(res) != 1 {
+		t.Fatalf("changes: %+v", res)
 	}
-	c := res.Changes[0]
-	if c.Kind != scan.Deleted || c.Path != "offline-deleted.txt" {
+	c := res[0]
+	if c.Kind != index.Deleted || c.Entry.Path != "offline-deleted.txt" {
 		t.Fatalf("got %+v", c)
 	}
 	if !c.Entry.Deleted {
@@ -135,12 +134,12 @@ func TestSkipsTailsyncStateDir(t *testing.T) {
 	writeFile(t, root, ".tailsync-write-deadbeef.tmp", "tmp")
 
 	idx := index.New()
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Changes) != 1 || res.Changes[0].Path != "ok.txt" {
-		t.Fatalf("changes: %+v", res.Changes)
+	if len(res) != 1 || res[0].Entry.Path != "ok.txt" {
+		t.Fatalf("changes: %+v", res)
 	}
 }
 
@@ -150,28 +149,26 @@ func TestResurrectionFromTombstone(t *testing.T) {
 	idx.MarkDeleted("back.txt", time.Now().Add(-time.Hour))
 	writeFile(t, root, "back.txt", "alive")
 
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Changes) != 1 || res.Changes[0].Kind != scan.Added {
-		t.Fatalf("want Added resurrection, got %+v", res.Changes)
+	if len(res) != 1 || res[0].Kind != index.Added {
+		t.Fatalf("want Added resurrection, got %+v", res)
 	}
 }
 
-func TestHashFile(t *testing.T) {
+func TestScanHashesContent(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "f"), []byte("hello"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	h, err := scan.HashFile(context.Background(), openRoot(t, root), "f")
+	writeFile(t, root, "f", "hello")
+	res, err := index.New().Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	// sha256("hello")
 	want := "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-	if h != want {
-		t.Fatalf("got %s want %s", h, want)
+	if len(res) != 1 || res[0].Entry.Hash != want {
+		t.Fatalf("got %+v want hash %s", res, want)
 	}
 }
 
@@ -179,11 +176,11 @@ func TestModeOnlyChange(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "m.txt", "same")
 	idx := index.New()
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	scan.Apply(idx, res)
+	idx.Apply(res)
 	p := filepath.Join(root, "m.txt")
 	if err := os.Chmod(p, 0o600); err != nil {
 		t.Fatal(err)
@@ -197,15 +194,15 @@ func TestModeOnlyChange(t *testing.T) {
 	_ = os.Chtimes(p, e.ModTime, e.ModTime)
 	_ = fi
 
-	res2, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res2, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res2.Changes) != 1 || res2.Changes[0].Kind != scan.Modified {
-		t.Fatalf("want mode Modified, got %+v", res2.Changes)
+	if len(res2) != 1 || res2[0].Kind != index.Modified {
+		t.Fatalf("want mode Modified, got %+v", res2)
 	}
-	if res2.Changes[0].Entry.Mode != 0o600 {
-		t.Fatalf("mode=%o", res2.Changes[0].Entry.Mode)
+	if res2[0].Entry.Mode != 0o600 {
+		t.Fatalf("mode=%o", res2[0].Entry.Mode)
 	}
 }
 
@@ -213,13 +210,13 @@ func TestMtimeOnlyChange(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "t.txt", "same")
 	fixed := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
-	opts := &scan.Options{Now: func() time.Time { return fixed }}
+	now := fixed
 	idx := index.New()
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, opts)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scan.Apply(idx, res)
+	idx.Apply(res)
 	prev, ok := idx.Get("t.txt")
 	if !ok {
 		t.Fatal("missing entry")
@@ -233,15 +230,15 @@ func TestMtimeOnlyChange(t *testing.T) {
 	}
 
 	later := fixed.Add(time.Minute)
-	opts.Now = func() time.Time { return later }
-	res2, err := scan.Scan(context.Background(), openRoot(t, root), idx, opts)
+	now = later
+	res2, err := idx.Scan(context.Background(), openRoot(t, root), now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res2.Changes) != 1 || res2.Changes[0].Kind != scan.Modified {
-		t.Fatalf("want mtime Modified, got %+v", res2.Changes)
+	if len(res2) != 1 || res2[0].Kind != index.Modified {
+		t.Fatalf("want mtime Modified, got %+v", res2)
 	}
-	c := res2.Changes[0].Entry
+	c := res2[0].Entry
 	if !c.ModTime.Equal(newMT) {
 		t.Fatalf("modtime: got %v want %v", c.ModTime, newMT)
 	}
@@ -257,13 +254,13 @@ func TestMtimeOnlyChange(t *testing.T) {
 	}
 
 	// No-op scan: nothing changed on disk → no changes.
-	scan.Apply(idx, res2)
-	res3, err := scan.Scan(context.Background(), openRoot(t, root), idx, opts)
+	idx.Apply(res2)
+	res3, err := idx.Scan(context.Background(), openRoot(t, root), now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res3.Changes) != 0 {
-		t.Fatalf("want no changes when nothing changed, got %+v", res3.Changes)
+	if len(res3) != 0 {
+		t.Fatalf("want no changes when nothing changed, got %+v", res3)
 	}
 }
 
@@ -271,11 +268,11 @@ func TestModeAndMtimeChange(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "both.txt", "same")
 	idx := index.New()
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	scan.Apply(idx, res)
+	idx.Apply(res)
 	prev, _ := idx.Get("both.txt")
 
 	p := filepath.Join(root, "both.txt")
@@ -287,14 +284,14 @@ func TestModeAndMtimeChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res2, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res2, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res2.Changes) != 1 || res2.Changes[0].Kind != scan.Modified {
-		t.Fatalf("want Modified, got %+v", res2.Changes)
+	if len(res2) != 1 || res2[0].Kind != index.Modified {
+		t.Fatalf("want Modified, got %+v", res2)
 	}
-	c := res2.Changes[0].Entry
+	c := res2[0].Entry
 	if c.Mode != 0o600 {
 		t.Fatalf("mode=%o", c.Mode)
 	}
@@ -325,15 +322,12 @@ func TestScanSkipsSymlinksAndEscapeLinks(t *testing.T) {
 	}
 
 	idx := index.New()
-	res, err := scan.Scan(context.Background(), openRoot(t, rootDir), idx, nil)
+	res, err := idx.Scan(context.Background(), openRoot(t, rootDir), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Changes) != 1 || res.Changes[0].Path != "ok.txt" {
-		t.Fatalf("scan should only see regular files, got %+v", res.Changes)
-	}
-	if _, ok := res.Disk["link"]; ok {
-		t.Fatal("symlink must not appear in disk map")
+	if len(res) != 1 || res[0].Entry.Path != "ok.txt" {
+		t.Fatalf("scan should only see regular files, got %+v", res)
 	}
 }
 
@@ -341,19 +335,18 @@ func TestApplyDoesNotClobberNewer(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "f.txt", "v1")
 	idx := index.New()
-	res, err := scan.Scan(context.Background(), openRoot(t, root), idx, nil)
+	res, err := idx.Scan(context.Background(), openRoot(t, root), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Peer applied a newer entry before Apply.
-	newer := res.Changes[0].Entry
+	newer := res[0].Entry
 	newer.Hash = "peer-newer"
 	newer.UpdatedAt = newer.UpdatedAt.Add(time.Hour)
 	idx.Set(newer)
 
-	n, applied := scan.Apply(idx, res)
-	if n != 0 || len(applied) != 0 {
-		t.Fatalf("stale scan should not apply, n=%d applied=%d", n, len(applied))
+	if applied := idx.Apply(res); len(applied) != 0 {
+		t.Fatalf("stale scan should not apply, applied=%d", len(applied))
 	}
 	e, _ := idx.Get("f.txt")
 	if e.Hash != "peer-newer" {

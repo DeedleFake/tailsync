@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -11,15 +12,12 @@ import (
 	"deedles.dev/tailsync/internal/proto"
 )
 
-// handshakeTimeout bounds Hello exchange on a new connection.
+// defaultHandshakeTimeout bounds Hello exchange on a new connection.
 const defaultHandshakeTimeout = 30 * time.Second
 
 // outboundHandshake opens the first stream, sends Hello, and reads HelloOK or
 // AlreadyConnected. On success returns remote node ID and port.
 func outboundHandshake(ctx context.Context, qconn *quic.Conn, localID string, localPort int, timeout time.Duration) (remoteID string, remotePort int, err error) {
-	if timeout <= 0 {
-		timeout = defaultHandshakeTimeout
-	}
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -84,9 +82,6 @@ func inboundHandshake(
 	decide func(remoteID string) bool,
 	verify func(ctx context.Context, remoteID string) error,
 ) (remoteID string, remotePort int, accepted bool, err error) {
-	if timeout <= 0 {
-		timeout = defaultHandshakeTimeout
-	}
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -152,5 +147,5 @@ func dialBackAddr(remoteAddr string, advertisedPort, localDefault int) string {
 	if port <= 0 {
 		return ""
 	}
-	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }

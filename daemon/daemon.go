@@ -13,12 +13,14 @@
 package daemon
 
 import (
+	"cmp"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/client/local"
@@ -178,7 +180,7 @@ type Config struct {
 //     optional network → re-check LWW → disk/index commit). Concurrent peer
 //     applies may run network I/O in parallel while unlocked; only decide and
 //     commit hold syncMu. The main Run loop keeps reconcile→notify responsive;
-//     pull batches run on a single-flight worker (pullWG) and do not block
+//     pull batches run on one worker goroutine (pullWG) and do not block
 //     notify scheduling. Notify fan-out is fire-and-forget and does not hold
 //     syncMu.
 //   - index.Index has its own RWMutex for map access. Holding syncMu does not
@@ -201,17 +203,14 @@ type Daemon struct {
 	// syncMu serializes reconcile and remote apply commits (see package comment).
 	syncMu sync.Mutex
 
-	// netMu guards injectNetChange so embedder InjectNetworkChange can race
-	// shutdown without observing a half-torn-down callback.
-	netMu           sync.Mutex
-	injectNetChange func() // NetModeTSNet: mon.InjectEvent after Up; nil otherwise
+	// injectNetChange is mon.InjectEvent after tsnet Up; nil otherwise.
+	// Atomic so embedder InjectNetworkChange can race shutdown.
+	injectNetChange atomic.Pointer[func()]
 
-	// meshGateMu guards the compiled mesh-trust policy (last Self snapshot).
-	// Set at listen and refreshed on status discovery; Hello reads it without
-	// re-fetching Self on every handshake.
-	meshGateMu  sync.RWMutex
-	meshGate    meshGate
-	hasMeshGate bool
+	// meshGate is the compiled mesh-trust policy (last Self snapshot). Set at
+	// listen and refreshed on status discovery; Hello reads it without
+	// re-fetching Self on every handshake. Nil when unknown.
+	meshGate atomic.Pointer[meshGate]
 
 	// streamWG tracks in-flight handleStream goroutines so Run can drain them
 	// before closing root (avoids nil/use-after-close races on d.root).
@@ -219,7 +218,7 @@ type Daemon struct {
 	// notifyWG tracks fire-and-forget notify streams; joined on shutdown before
 	// root/network teardown so handlers never see nil shared resources.
 	notifyWG sync.WaitGroup
-	// pullWG tracks the single-flight pull worker; joined on shutdown with
+	// pullWG tracks the pull worker; joined on shutdown with
 	// notifyWG so pull streams cannot use root after close.
 	pullWG sync.WaitGroup
 
@@ -232,41 +231,36 @@ type Daemon struct {
 	appliesSinceSave int
 
 	// pullSem limits concurrent content pull streams across peers.
-	pullSem chan struct{}
+	pullSem semaphore
 	// serveSem limits concurrent inbound serve ops (manifest/file/delta).
-	serveSem chan struct{}
+	serveSem semaphore
 
 	// notifySeen dedupes content keys successfully advertised (storm prevention).
 	notifySeen *notifyTracker
-	// needPull is allocated in New and never niled; requestPull coalesces
-	// pull wake-ups safely concurrent with onNotify and Run shutdown.
+	// needPull wakes the pull worker. It is allocated in New and never niled,
+	// so requestPull is safe concurrent with onNotify and Run shutdown.
 	needPull signal
-
-	// pullFlight single-flights background pull batches (see schedulePull).
-	pullFlight pullFlight
 }
 
 // InjectNetworkChange signals tsnet's netmon that host connectivity changed
 // (Android ConnectivityManager updates). No-op when not in tsnet mode, before
 // Up succeeds, or after network backend teardown. Safe concurrent with [Daemon.Run]
-// and Run shutdown (context cancel): copies the inject func under netMu, then
-// invokes it outside the lock.
+// and Run shutdown (context cancel).
 func (d *Daemon) InjectNetworkChange() {
 	if d == nil {
 		return
 	}
-	d.netMu.Lock()
-	f := d.injectNetChange
-	d.netMu.Unlock()
-	if f != nil {
-		f()
+	if f := d.injectNetChange.Load(); f != nil {
+		(*f)()
 	}
 }
 
 func (d *Daemon) setInjectNetChange(f func()) {
-	d.netMu.Lock()
-	d.injectNetChange = f
-	d.netMu.Unlock()
+	if f == nil {
+		d.injectNetChange.Store(nil)
+		return
+	}
+	d.injectNetChange.Store(&f)
 }
 
 // New constructs a Daemon from cfg (does not start it).
@@ -301,59 +295,31 @@ func New(cfg Config) (*Daemon, error) {
 			cfg.Hostname = host
 		}
 	}
-	if cfg.Port == 0 {
-		cfg.Port = DefaultPort
-	}
-	if cfg.ScanInterval <= 0 {
-		cfg.ScanInterval = DefaultScanInterval
-	}
-	if cfg.SyncInterval <= 0 {
-		cfg.SyncInterval = DefaultSyncInterval
-	}
-	if cfg.WatchDebounce <= 0 {
-		cfg.WatchDebounce = DefaultWatchDebounce
-	}
-	if cfg.BlockSize <= 0 {
-		cfg.BlockSize = DefaultBlockSize
-	}
-	if cfg.MaxFileBytes <= 0 {
-		cfg.MaxFileBytes = DefaultMaxFileBytes
-	}
-	if cfg.DialTimeout <= 0 {
-		cfg.DialTimeout = DefaultDialTimeout
-	}
-	if cfg.DiscoveryConcurrency <= 0 {
-		cfg.DiscoveryConcurrency = DefaultDiscoveryConcurrency
-	}
-	if cfg.PullStreamConcurrency <= 0 {
-		cfg.PullStreamConcurrency = DefaultPullStreamConcurrency
-	}
-	if cfg.HeartbeatInterval <= 0 {
-		cfg.HeartbeatInterval = DefaultHeartbeatInterval
-	}
-	if cfg.TombstoneTTL <= 0 {
-		cfg.TombstoneTTL = DefaultTombstoneTTL
-	}
+	cfg.Port = cmp.Or(cfg.Port, DefaultPort)
+	cfg.ScanInterval = positive(cfg.ScanInterval, DefaultScanInterval)
+	cfg.SyncInterval = positive(cfg.SyncInterval, DefaultSyncInterval)
+	cfg.WatchDebounce = positive(cfg.WatchDebounce, DefaultWatchDebounce)
+	cfg.BlockSize = positive(cfg.BlockSize, DefaultBlockSize)
+	cfg.MaxFileBytes = positive(cfg.MaxFileBytes, DefaultMaxFileBytes)
+	cfg.DialTimeout = positive(cfg.DialTimeout, DefaultDialTimeout)
+	cfg.DiscoveryConcurrency = positive(cfg.DiscoveryConcurrency, DefaultDiscoveryConcurrency)
+	cfg.PullStreamConcurrency = positive(cfg.PullStreamConcurrency, DefaultPullStreamConcurrency)
+	cfg.HeartbeatInterval = positive(cfg.HeartbeatInterval, DefaultHeartbeatInterval)
+	cfg.TombstoneTTL = positive(cfg.TombstoneTTL, DefaultTombstoneTTL)
+	cfg.ListenHost = cmp.Or(cfg.ListenHost, "127.0.0.1")
 	cfg.MeshTag, err = parseMeshTag(cfg.MeshTag)
 	if err != nil {
 		return nil, err
 	}
-	log := cfg.Logger
-	if log == nil {
-		log = slog.Default()
-	}
-	if cfg.ListenHost == "" {
-		cfg.ListenHost = "127.0.0.1"
-	}
 
-	quicTLS, err := generateQUICTLSConfig()
+	quicTLS, err := peer.ServerTLS()
 	if err != nil {
 		return nil, err
 	}
 
 	return &Daemon{
 		cfg:        cfg,
-		log:        log,
+		log:        cmp.Or(cfg.Logger, slog.Default()),
 		quicTLS:    quicTLS,
 		pullSem:    make(chan struct{}, cfg.PullStreamConcurrency),
 		serveSem:   make(chan struct{}, cfg.PullStreamConcurrency),
@@ -362,46 +328,17 @@ func New(cfg Config) (*Daemon, error) {
 	}, nil
 }
 
+func positive[T int | int64 | time.Duration](v, def T) T {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
 // fileMode returns mode, or 0o644 when mode is zero (peer omitted permissions).
 func fileMode(mode os.FileMode) os.FileMode {
 	if mode == 0 {
 		return 0o644
 	}
 	return mode
-}
-
-// pullFlight single-flights background pull batches so the main loop can keep
-// reconcile→notify responsive while a pull is in flight. A request that arrives
-// during a running batch sets pending and runs once more after the current batch.
-type pullFlight struct {
-	mu      sync.Mutex
-	running bool
-	pending bool
-}
-
-// tryStart returns true if the caller should run a pull batch. If a batch is
-// already running, marks pending and returns false.
-func (f *pullFlight) tryStart() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.running {
-		f.pending = true
-		return false
-	}
-	f.running = true
-	return true
-}
-
-// finish clears running, or returns true if another batch should run immediately
-// because work was requested while the previous batch was in flight.
-func (f *pullFlight) finish() (runAgain bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.pending {
-		f.pending = false
-		// keep running true for the follow-up batch
-		return true
-	}
-	f.running = false
-	return false
 }

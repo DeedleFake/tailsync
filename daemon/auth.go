@@ -26,7 +26,7 @@ func newAuthURLTracker(emit func(url string)) *authURLTracker {
 // observe delivers url to the callback when non-empty and distinct from the
 // last delivered URL. Safe for concurrent use.
 func (t *authURLTracker) observe(url string) {
-	if t == nil || url == "" {
+	if url == "" {
 		return
 	}
 	t.mu.Lock()
@@ -35,21 +35,8 @@ func (t *authURLTracker) observe(url string) {
 		return
 	}
 	t.lastURL = url
-	cb := t.emit
 	t.mu.Unlock()
-	if cb != nil {
-		cb(url)
-	}
-}
-
-// last returns the most recently observed URL (for tests).
-func (t *authURLTracker) last() string {
-	if t == nil {
-		return ""
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.lastURL
+	t.emit(url)
 }
 
 // authURLFromNotify extracts a browser login URL from an IPN bus notification.
@@ -66,14 +53,6 @@ func authURLFromNotify(n ipn.Notify) string {
 		}
 	}
 	return ""
-}
-
-// authURLFromStatus returns Status.AuthURL when set.
-func authURLFromStatus(st *ipnstate.Status) string {
-	if st == nil {
-		return ""
-	}
-	return st.AuthURL
 }
 
 // backendRunning reports whether status indicates the node is Running.
@@ -107,9 +86,6 @@ func authURLToObserve(st *ipnstate.Status) string {
 // caller may Close the tsnet server without racing LocalClient use, and
 // OnAuthURL will not be invoked after this function returns.
 func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker *authURLTracker) {
-	if tracker == nil {
-		return
-	}
 	lc, err := waitLocalClient(ctx, s)
 	if err != nil {
 		return
@@ -118,7 +94,6 @@ func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker
 	// Primary path: IPN bus (BrowseToURL / initial status).
 	// Local cancel joins the bus goroutine on every exit (Running, parent cancel).
 	busCtx, busCancel := context.WithCancel(ctx)
-	defer busCancel()
 	busDone := make(chan struct{})
 	go func() {
 		defer close(busDone)
@@ -129,34 +104,19 @@ func (d *Daemon) watchTSNetAuthURL(ctx context.Context, s *tsnet.Server, tracker
 		<-busDone
 	}()
 
-	// Backup: periodic Status.AuthURL (covers delayed URL assignment).
+	// Backup: periodic Status.AuthURL (covers delayed URL assignment). When
+	// the bus ends (error or Running), keep polling until ctx cancel or
+	// Running so a late AuthURL still surfaces before Up returns.
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-
-	if d.pollAuthStatus(ctx, lc, tracker) {
-		return
-	}
-	for {
+	wake := busDone
+	for !d.pollAuthStatus(ctx, lc, tracker) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-busDone:
-			// Bus ended (error or Running); keep polling until ctx cancel
-			// or Running so a late AuthURL still surfaces before Up returns.
-			for {
-				if d.pollAuthStatus(ctx, lc, tracker) {
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
+		case <-wake:
+			wake = nil
 		case <-ticker.C:
-			if d.pollAuthStatus(ctx, lc, tracker) {
-				return
-			}
 		}
 	}
 }
@@ -184,9 +144,7 @@ func waitLocalClient(ctx context.Context, s *tsnet.Server) (*local.Client, error
 func (d *Daemon) watchIPNAuthBus(ctx context.Context, lc *local.Client, tracker *authURLTracker) {
 	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus)
 	if err != nil {
-		if d != nil && d.log != nil {
-			d.log.Debug("tsnet auth bus watch unavailable", "err", err)
-		}
+		d.log.Debug("tsnet auth bus watch unavailable", "err", err)
 		return
 	}
 	defer watcher.Close()

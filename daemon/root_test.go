@@ -5,12 +5,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"deedles.dev/tailsync/internal/atomicfile"
+	"deedles.dev/tailsync/internal/index"
 )
 
 // TestRootConfinesSymlinkEscape verifies that a symlink under the sync tree
 // pointing outside cannot be used to read or write outside via Root I/O
-// (defense-in-depth beyond relPath string checks).
+// (defense-in-depth beyond index.CleanRel string checks).
 func TestRootConfinesSymlinkEscape(t *testing.T) {
 	base := t.TempDir()
 	syncDir := filepath.Join(base, "sync")
@@ -50,7 +50,7 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 
 	// Write via atomicfile must not replace the outside target through the link.
 	// On Linux, Root Rename replaces the symlink with a regular file in-tree.
-	err = atomicfile.WriteFileRoot(root, "escape", []byte("pwned"), 0o644)
+	err = index.WriteFile(root, "escape", []byte("pwned"), 0o644)
 	data, readErr := os.ReadFile(secretPath)
 	if readErr != nil {
 		t.Fatal(readErr)
@@ -81,11 +81,6 @@ func TestRootConfinesSymlinkEscape(t *testing.T) {
 		}
 	}
 
-	// relPath still rejects ".." escapes at the string layer.
-	d := &Daemon{cfg: Config{Dir: syncDir}, root: root}
-	if _, err := d.relPath("../outside/secret.txt"); err == nil {
-		t.Fatal("relPath should reject parent escape")
-	}
 }
 
 // TestRootConfinesDirSymlinkEscape covers an intermediate directory symlink
@@ -120,7 +115,7 @@ func TestRootConfinesDirSymlinkEscape(t *testing.T) {
 	if _, err := root.Stat("subdir/x"); err == nil {
 		t.Fatal("root.Stat via dir symlink should fail")
 	}
-	if err := atomicfile.WriteFileRoot(root, "subdir/x", []byte("pwned"), 0o644); err == nil {
+	if err := index.WriteFile(root, "subdir/x", []byte("pwned"), 0o644); err == nil {
 		t.Fatal("WriteFileRoot via dir symlink should fail")
 	}
 	// Outside tree must be unchanged (no new file, marker intact).
@@ -144,7 +139,7 @@ func TestWriteFileRootCreatesNested(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = root.Close() })
 
-	if err := atomicfile.WriteFileRoot(root, "a/b/c.txt", []byte("hi"), 0o640); err != nil {
+	if err := index.WriteFile(root, "a/b/c.txt", []byte("hi"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	got, err := root.ReadFile("a/b/c.txt")
@@ -182,7 +177,7 @@ func TestWriteFileRootRejectsBadPaths(t *testing.T) {
 	t.Cleanup(func() { _ = root.Close() })
 
 	for _, p := range []string{"", ".", "..", "/etc/passwd", "a/../../x", "../x"} {
-		if err := atomicfile.WriteFileRoot(root, p, []byte("x"), 0o644); err == nil {
+		if err := index.WriteFile(root, p, []byte("x"), 0o644); err == nil {
 			t.Fatalf("WriteFileRoot(%q) should fail", p)
 		}
 	}

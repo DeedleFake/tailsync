@@ -10,10 +10,8 @@ import (
 	"net"
 	"os"
 	"sync"
-	"syscall"
 	"time"
 
-	"deedles.dev/tailsync/internal/atomicfile"
 	"deedles.dev/tailsync/internal/delta"
 	"deedles.dev/tailsync/internal/index"
 	"deedles.dev/tailsync/internal/peer"
@@ -104,27 +102,20 @@ func (d *Daemon) pullPeers(ctx context.Context) {
 	if d.mesh == nil {
 		return
 	}
-	snap := d.mesh.Snapshot()
-	if len(snap) == 0 {
+	sessions := d.mesh.Sessions()
+	if len(sessions) == 0 {
 		return
 	}
-	d.log.Debug("pull peers", "count", len(snap))
+	d.log.Debug("pull peers", "count", len(sessions))
 
 	var wg sync.WaitGroup
-	for _, info := range snap {
+	for _, sess := range sessions {
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		if !info.Healthy {
-			continue
-		}
-		sess := d.mesh.Session(info.NodeID)
-		if sess == nil || !sess.Healthy() {
-			continue
-		}
 		wg.Go(func() {
 			if err := d.pullFromSession(ctx, sess); err != nil {
-				d.log.Warn("pull peer", "peer", info.NodeID, "addr", info.Addr, "err", err)
+				d.log.Warn("pull peer", "peer", sess.NodeID(), "addr", sess.Addr(), "err", err)
 			}
 		})
 	}
@@ -145,7 +136,7 @@ func (d *Daemon) pullFromSession(ctx context.Context, sess *peer.Session) error 
 	}
 
 	changed := false
-	var acquired []index.ManifestEntry
+	var acquired []index.Entry
 	var transportErr error
 	for _, remote := range entries {
 		if err := ctx.Err(); err != nil {
@@ -207,27 +198,34 @@ func (d *Daemon) invalidateSessionOnTransport(sess *peer.Session, err error) {
 	d.invalidateSessionOnHardIO(sess, err)
 }
 
-func (d *Daemon) fetchManifest(ctx context.Context, sess *peer.Session) ([]index.ManifestEntry, error) {
+func (d *Daemon) fetchManifest(ctx context.Context, sess *peer.Session) ([]index.Entry, error) {
+	msg, err := d.request(ctx, sess, "manifest", proto.NewManifestReq(), proto.TypeManifest)
+	return msg.Header.Entries, err
+}
+
+// request sends req on a new stream and returns the response of type want.
+// A TypeError response is a logical error; every other failure is transport.
+func (d *Daemon) request(ctx context.Context, sess *peer.Session, name string, req proto.Message, want proto.Type) (proto.Message, error) {
 	conn, err := sess.OpenStream(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("open manifest stream: %w", err)
+		return proto.Message{}, fmt.Errorf("%w: open %s stream: %w", errTransport, name, err)
 	}
 	defer conn.Close()
 	d.setConnDeadline(conn, ctx)
-	if err := proto.Encode(conn, proto.NewManifestReq()); err != nil {
-		return nil, fmt.Errorf("%w: encode manifest_req: %w", errTransport, err)
+	if err := proto.Encode(conn, req); err != nil {
+		return proto.Message{}, fmt.Errorf("%w: encode %s: %w", errTransport, req.Header.Type, err)
 	}
-	man, err := proto.Decode(conn)
+	msg, err := proto.Decode(conn)
 	if err != nil {
-		return nil, fmt.Errorf("%w: manifest: %w", errTransport, err)
+		return proto.Message{}, fmt.Errorf("%w: decode %s response: %w", errTransport, name, err)
 	}
-	if man.Header.Type == proto.TypeError {
-		return nil, peerLogical(man.Header.Error)
+	switch msg.Header.Type {
+	case want:
+		return msg, nil
+	case proto.TypeError:
+		return proto.Message{}, peerLogical(msg.Header.Error)
 	}
-	if man.Header.Type != proto.TypeManifest {
-		return nil, fmt.Errorf("%w: expected manifest, got %q", errTransport, man.Header.Type)
-	}
-	return man.Header.Entries, nil
+	return proto.Message{}, fmt.Errorf("%w: expected %s, got %q", errTransport, want, msg.Header.Type)
 }
 
 // applyRemote reconciles one remote manifest entry via the peer session.
@@ -236,14 +234,12 @@ func (d *Daemon) fetchManifest(ctx context.Context, sess *peer.Session) ([]index
 // re-check LWW, then atomic write + index commit. Other peer applies may run
 // during the unlocked pull; commits re-take syncMu. Reconcile may run on the
 // main loop concurrently with pull (serialized with apply commits via syncMu).
-func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote index.ManifestEntry) (bool, error) {
-	rel, err := d.relPath(remote.Path)
+func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote index.Entry) (bool, error) {
+	rel, err := index.CleanRel(remote.Path)
 	if err != nil {
 		return false, fmt.Errorf("reject path: %w", err)
 	}
 	remote.Path = rel
-	re := index.EntryFromManifest(remote)
-
 	if !remote.Deleted && remote.Hash == "" {
 		return false, peerLogical(fmt.Sprintf("live entry %q missing content hash", remote.Path))
 	}
@@ -253,7 +249,6 @@ func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote ind
 		d.syncMu.Unlock()
 		return false, err
 	}
-
 	local, hasLocal := d.idx.Get(remote.Path)
 	diskPresent := false
 	if hasLocal && !local.Deleted && !remote.Deleted && local.Hash == remote.Hash {
@@ -265,94 +260,61 @@ func (d *Daemon) applyRemote(ctx context.Context, sess *peer.Session, remote ind
 		}
 	}
 
-	dec := decideApply(local, hasLocal, re, diskPresent)
-
+	dec := decideApply(local, hasLocal, remote, diskPresent)
+	if dec.kind != applyContent {
+		defer d.syncMu.Unlock()
+	}
 	switch dec.kind {
-	case applyNoop:
-		d.syncMu.Unlock()
-		return false, nil
-
 	case applyTombstone:
-		ok := d.idx.SetIfWins(re)
+		ok := d.idx.SetIfWins(remote)
 		if ok {
 			d.appliesSinceSave++
 		}
-		d.syncMu.Unlock()
 		return ok, nil
-
 	case applyDeleteLive:
-		changed, err := d.execDeleteLive(re)
-		d.syncMu.Unlock()
-		return changed, err
-
+		return d.execDeleteLive(remote)
 	case applyMetaOnly:
-		changed, err := d.execMetaOnly(local, re)
-		d.syncMu.Unlock()
-		return changed, err
-
+		return d.execMetaOnly(local, remote)
 	case applyContent:
-		useDelta := dec.useDelta
 		d.syncMu.Unlock()
-
-		data, got, err := d.pullAndVerify(ctx, sess, remote, useDelta)
+		data, got, err := d.pullAndVerify(ctx, sess, remote, dec.useDelta)
 		if err != nil {
 			return false, err
 		}
 		if err := d.checkFileSize(remote.Path, int64(len(data))); err != nil {
 			return false, err
 		}
-
 		d.syncMu.Lock()
 		defer d.syncMu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		return d.commitContent(re, data, got)
+		return d.commitContent(remote, data, got)
 	}
-
-	d.syncMu.Unlock()
 	return false, nil
 }
 
 // pullAndVerify fetches remote bytes (delta and/or full) and returns data whose
 // SHA-256 matches remote.Hash. On delta success with a hash mismatch (e.g. basis
 // raced with another commit), retries a full pull once before failing.
-func (d *Daemon) pullAndVerify(ctx context.Context, sess *peer.Session, remote index.ManifestEntry, useDelta bool) ([]byte, string, error) {
+func (d *Daemon) pullAndVerify(ctx context.Context, sess *peer.Session, remote index.Entry, useDelta bool) ([]byte, string, error) {
 	data, err := d.pullContent(ctx, sess, remote, useDelta)
-	if err != nil {
-		return nil, "", err
-	}
-	sum := sha256.Sum256(data)
-	got := hex.EncodeToString(sum[:])
-	if got == remote.Hash {
-		return data, got, nil
-	}
-
-	if useDelta {
-		d.log.Warn("hash mismatch after delta; retrying full pull",
-			"path", remote.Path,
-			"got", got,
-			"want", remote.Hash,
-			"use_delta", true,
-		)
-		data, err = d.pullFull(ctx, sess, remote)
+	for retry := useDelta; ; retry = false {
 		if err != nil {
 			return nil, "", err
 		}
-		sum = sha256.Sum256(data)
-		got = hex.EncodeToString(sum[:])
+		sum := sha256.Sum256(data)
+		got := hex.EncodeToString(sum[:])
 		if got == remote.Hash {
 			return data, got, nil
 		}
+		if !retry {
+			d.log.Warn("hash mismatch after pull", "path", remote.Path, "got", got, "want", remote.Hash, "use_delta", useDelta)
+			return nil, "", peerLogical(fmt.Sprintf("hash mismatch for %s: got %s want %s", remote.Path, got, remote.Hash))
+		}
+		d.log.Warn("hash mismatch after delta; retrying full pull", "path", remote.Path, "got", got, "want", remote.Hash, "use_delta", true)
+		data, err = d.pullFull(ctx, sess, remote)
 	}
-
-	d.log.Warn("hash mismatch after pull",
-		"path", remote.Path,
-		"got", got,
-		"want", remote.Hash,
-		"use_delta", useDelta,
-	)
-	return nil, "", peerLogical(fmt.Sprintf("hash mismatch for %s: got %s want %s", remote.Path, got, remote.Hash))
 }
 
 // execDeleteLive removes a live local file for a winning remote tombstone.
@@ -453,7 +415,7 @@ func (d *Daemon) commitContent(re index.Entry, data []byte, got string) (bool, e
 	}
 
 	mode := fileMode(re.Mode)
-	if err := atomicfile.WriteFileRoot(d.root, re.Path, data, mode); err != nil {
+	if err := index.WriteFile(d.root, re.Path, data, mode); err != nil {
 		return false, err
 	}
 	// Always commit content after a successful write so scan cannot promote the
@@ -491,44 +453,8 @@ func (d *Daemon) commitContent(re index.Entry, data []byte, got string) (bool, e
 	return true, nil
 }
 
-// errDial aliases peer.ErrDial for tests and soft-fail classification.
-var errDial = peer.ErrDial
-
-// isDialSoftFail reports dial-phase failures that are expected when discovery
-// includes nodes not running tailsync (timeout, refused, unreachable).
-func isDialSoftFail(err error) bool {
-	if err == nil || !errors.Is(err, errDial) {
-		return false
-	}
-	return isSoftDialNetworkErr(err)
-}
-
-func isSoftDialNetworkErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	if errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EHOSTUNREACH) ||
-		errors.Is(err, syscall.ENETUNREACH) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		return true
-	}
-	return false
-}
-
 // pullContent fetches remote bytes without holding syncMu (one stream per file).
-func (d *Daemon) pullContent(ctx context.Context, sess *peer.Session, remote index.ManifestEntry, useDelta bool) ([]byte, error) {
+func (d *Daemon) pullContent(ctx context.Context, sess *peer.Session, remote index.Entry, useDelta bool) ([]byte, error) {
 	if useDelta {
 		data, err := d.pullDelta(ctx, sess, remote)
 		if err != nil {
@@ -546,25 +472,10 @@ func (d *Daemon) pullContent(ctx context.Context, sess *peer.Session, remote ind
 
 // acquirePullSlot blocks until a global pull stream slot is available.
 func (d *Daemon) acquirePullSlot(ctx context.Context) error {
-	if d.pullSem == nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	select {
-	case d.pullSem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (d *Daemon) releasePullSlot() {
-	if d.pullSem == nil {
-		return
-	}
-	select {
-	case <-d.pullSem:
-	default:
-	}
+	return d.pullSem.acquire(ctx)
 }
 
 // diskUnsynced reports whether a live file at rel has drifted from the index
@@ -646,81 +557,33 @@ func (d *Daemon) maybeSaveLocked() {
 	}
 }
 
-func (d *Daemon) pullFull(ctx context.Context, sess *peer.Session, remote index.ManifestEntry) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (d *Daemon) pullFull(ctx context.Context, sess *peer.Session, remote index.Entry) ([]byte, error) {
 	if err := d.acquirePullSlot(ctx); err != nil {
 		return nil, err
 	}
-	defer d.releasePullSlot()
-
-	conn, err := sess.OpenStream(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("%w: open file stream: %w", errTransport, err)
-	}
-	defer conn.Close()
-	d.setConnDeadline(conn, ctx)
-
-	if err := proto.Encode(conn, proto.NewFileReq(remote.Path, remote.Hash)); err != nil {
-		return nil, fmt.Errorf("%w: encode file_req: %w", errTransport, err)
-	}
-	msg, err := proto.Decode(conn)
-	if err != nil {
-		return nil, fmt.Errorf("%w: decode file response: %w", errTransport, err)
-	}
-	if msg.Header.Type == proto.TypeError {
-		return nil, peerLogical(msg.Header.Error)
-	}
-	if msg.Header.Type != proto.TypeFileData {
-		return nil, fmt.Errorf("%w: expected file_data, got %q", errTransport, msg.Header.Type)
-	}
-	return msg.Payload, nil
+	defer d.pullSem.release()
+	msg, err := d.request(ctx, sess, "file", proto.NewFileReq(remote.Path, remote.Hash), proto.TypeFileData)
+	return msg.Payload, err
 }
 
-func (d *Daemon) pullDelta(ctx context.Context, sess *peer.Session, remote index.ManifestEntry) ([]byte, error) {
+func (d *Daemon) pullDelta(ctx context.Context, sess *peer.Session, remote index.Entry) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	basis, fi, err := d.readFileLimited(remote.Path)
+	basis, err := d.readFileLimited(remote.Path)
 	if err != nil {
 		// Local basis missing/unreadable is a logical failure for this path.
 		return nil, peerLogical(err.Error())
 	}
-	_ = fi
-	sig, err := delta.SignBytes(basis, d.cfg.BlockSize)
-	if err != nil {
-		return nil, peerLogical(err.Error())
-	}
-	sigRaw, err := delta.MarshalSignature(sig)
-	if err != nil {
-		return nil, peerLogical(err.Error())
-	}
+	sigRaw := delta.MarshalSignature(delta.Sign(basis, d.cfg.BlockSize))
 
 	if err := d.acquirePullSlot(ctx); err != nil {
 		return nil, err
 	}
-	defer d.releasePullSlot()
-
-	conn, err := sess.OpenStream(ctx)
+	defer d.pullSem.release()
+	msg, err := d.request(ctx, sess, "delta", proto.NewDeltaReq(remote.Path, remote.Hash, d.cfg.BlockSize, sigRaw), proto.TypeDelta)
 	if err != nil {
-		return nil, fmt.Errorf("%w: open delta stream: %w", errTransport, err)
-	}
-	defer conn.Close()
-	d.setConnDeadline(conn, ctx)
-
-	if err := proto.Encode(conn, proto.NewDeltaReq(remote.Path, remote.Hash, d.cfg.BlockSize, sigRaw)); err != nil {
-		return nil, fmt.Errorf("%w: encode delta_req: %w", errTransport, err)
-	}
-	msg, err := proto.Decode(conn)
-	if err != nil {
-		return nil, fmt.Errorf("%w: decode delta response: %w", errTransport, err)
-	}
-	if msg.Header.Type == proto.TypeError {
-		return nil, peerLogical(msg.Header.Error)
-	}
-	if msg.Header.Type != proto.TypeDelta {
-		return nil, fmt.Errorf("%w: expected delta, got %q", errTransport, msg.Header.Type)
+		return nil, err
 	}
 	del, err := delta.UnmarshalDelta(msg.Payload)
 	if err != nil {

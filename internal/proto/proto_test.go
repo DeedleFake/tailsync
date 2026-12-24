@@ -39,7 +39,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 }
 
 func TestManifestMessage(t *testing.T) {
-	entries := []index.ManifestEntry{
+	entries := []index.Entry{
 		{Path: "x", Hash: "1", UpdatedAt: time.Now()},
 		{Path: "y", Deleted: true, UpdatedAt: time.Now()},
 	}
@@ -75,7 +75,7 @@ func TestHello(t *testing.T) {
 }
 
 func TestNotifyRoundTrip(t *testing.T) {
-	hints := []index.ManifestEntry{
+	hints := []index.Entry{
 		{Path: "a.txt", Hash: "abc", UpdatedAt: time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)},
 	}
 	var buf bytes.Buffer

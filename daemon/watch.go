@@ -11,7 +11,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
-	"deedles.dev/tailsync/internal/pathutil"
+	"deedles.dev/tailsync/internal/index"
 )
 
 // watchIgnore reports whether an absolute path under the sync root should be
@@ -31,7 +31,7 @@ func watchIgnore(root, name string) bool {
 		return true
 	}
 	for part := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
-		if pathutil.IsReservedComponent(part) {
+		if index.IsReserved(part) {
 			return true
 		}
 	}
@@ -123,23 +123,10 @@ func (d *Daemon) startFSWatch(ctx context.Context, requestReconcile func()) (sto
 }
 
 func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher, requestReconcile func()) {
-	debounce := time.NewTimer(0)
-	if !debounce.Stop() {
-		<-debounce.C
-	}
+	// Timers since Go 1.23 never deliver a stale value after Stop or Reset.
+	debounce := time.NewTimer(time.Hour)
+	debounce.Stop()
 	defer debounce.Stop()
-
-	pending := false
-	armDebounce := func() {
-		pending = true
-		if !debounce.Stop() {
-			select {
-			case <-debounce.C:
-			default:
-			}
-		}
-		debounce.Reset(d.cfg.WatchDebounce)
-	}
 
 	for {
 		select {
@@ -162,7 +149,7 @@ func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher, requestReco
 			if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
 				_ = w.Remove(ev.Name)
 			}
-			armDebounce()
+			debounce.Reset(d.cfg.WatchDebounce)
 		case err, ok := <-w.Errors:
 			if !ok {
 				return
@@ -171,10 +158,6 @@ func (d *Daemon) watchLoop(ctx context.Context, w *fsnotify.Watcher, requestReco
 				d.log.Debug("fs watch error", "err", err)
 			}
 		case <-debounce.C:
-			if !pending {
-				continue
-			}
-			pending = false
 			requestReconcile()
 		}
 	}

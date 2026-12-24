@@ -2,13 +2,7 @@ package peer
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
-	"math/big"
+	"log/slog"
 	"net"
 	"testing"
 	"time"
@@ -16,51 +10,8 @@ import (
 	"deedles.dev/tailsync/internal/proto"
 )
 
-func managerTLS(t *testing.T) *tls.Config {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{
-		SerialNumber: serial,
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{tlsCert},
-		NextProtos:   []string{ALPN},
-		MinVersion:   tls.VersionTLS13,
-	}
-}
-
 func TestManagerPersistentSessionAndStream(t *testing.T) {
-	serverTLS := managerTLS(t)
-	clientTLS := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{ALPN},
-		MinVersion:         tls.VersionTLS13,
-	}
+	serverTLS := testTLS(t)
 
 	pcA, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -80,12 +31,11 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 		NodeID:            "node-a",
 		Port:              portA,
 		ServerTLS:         serverTLS,
-		ClientTLS:         clientTLS,
 		DialTimeout:       2 * time.Second,
 		HandshakeTimeout:  2 * time.Second,
 		HeartbeatInterval: time.Hour, // disable for test noise
-		Candidates: func(ctx context.Context) []Candidate {
-			return []Candidate{{Addr: addrB}}
+		Candidates: func(ctx context.Context) []string {
+			return []string{addrB}
 		},
 	})
 	if err != nil {
@@ -105,12 +55,11 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 		NodeID:            "node-b",
 		Port:              portB,
 		ServerTLS:         serverTLS,
-		ClientTLS:         clientTLS,
 		DialTimeout:       2 * time.Second,
 		HandshakeTimeout:  2 * time.Second,
 		HeartbeatInterval: time.Hour,
-		Candidates: func(ctx context.Context) []Candidate {
-			return []Candidate{{Addr: addrA}}
+		Candidates: func(ctx context.Context) []string {
+			return []string{addrA}
 		},
 	})
 	if err != nil {
@@ -135,15 +84,15 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 	// Wait for connection.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(ma.Snapshot()) > 0 && len(mb.Snapshot()) > 0 {
+		if len(ma.Sessions()) > 0 && len(mb.Sessions()) > 0 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(ma.Snapshot()) == 0 {
+	if len(ma.Sessions()) == 0 {
 		t.Fatal("a has no peers")
 	}
-	if len(mb.Snapshot()) == 0 {
+	if len(mb.Sessions()) == 0 {
 		t.Fatal("b has no peers")
 	}
 
@@ -152,8 +101,8 @@ func TestManagerPersistentSessionAndStream(t *testing.T) {
 	if sess == nil {
 		// Might be connected under reverse if b dialed first and a's session is inbound.
 		// Snapshot tells us the peer id.
-		for _, info := range ma.Snapshot() {
-			sess = ma.Session(info.NodeID)
+		for _, s := range ma.Sessions() {
+			sess = s
 			break
 		}
 	}
@@ -203,15 +152,15 @@ func TestActivateIfCurrentRejectsNonCurrent(t *testing.T) {
 		},
 		ctx: context.Background(),
 	}
-	s1 := newSession(SessionConfig{NodeID: "b", LocalID: "a", Dialer: true})
-	s2 := newSession(SessionConfig{NodeID: "b", LocalID: "a", Dialer: true})
-	if res, _ := r.Install(s1); res != installAccepted {
+	s1 := newSession("b", "a", "", true, nil, slog.Default(), nil)
+	s2 := newSession("b", "a", "", true, nil, slog.Default(), nil)
+	if ok, _ := r.Install(s1); !ok {
 		t.Fatal("install s1")
 	}
 	s1.markUnhealthy()
-	res, old := r.Install(s2)
-	if res != installReplaced || old != s1 {
-		t.Fatalf("replace: res=%v old=%v", res, old)
+	ok, old := r.Install(s2)
+	if !ok || old != s1 {
+		t.Fatalf("replace: ok=%v old=%v", ok, old)
 	}
 	if m.activateIfCurrent(context.Background(), s1) {
 		t.Fatal("must reject non-current session")

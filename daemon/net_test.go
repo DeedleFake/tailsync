@@ -1,17 +1,13 @@
 package daemon
 
 import (
-	"context"
-	"fmt"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -22,8 +18,6 @@ import (
 	"tailscale.com/types/views"
 
 	"deedles.dev/tailsync/internal/delta"
-	"deedles.dev/tailsync/internal/index"
-	"deedles.dev/tailsync/internal/peer"
 )
 
 // test user IDs for PeerStatus / WhoIs ownership fixtures
@@ -692,126 +686,6 @@ func TestMeshGateFromWhoIs(t *testing.T) {
 	}
 }
 
-func freeUDPPort(t *testing.T) int {
-	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := pc.LocalAddr().(*net.UDPAddr).Port
-	_ = pc.Close()
-	return port
-}
-
-func TestEndpointPartialBind(t *testing.T) {
-	// One bindable localhost address and one that should fail (TEST-NET-3).
-	port := freeUDPPort(t)
-	good := fmt.Sprintf("127.0.0.1:%d", port)
-	bad := fmt.Sprintf("203.0.113.1:%d", port)
-
-	serverTLS, err := generateQUICTLSConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep, err := peer.NewEndpoint(serverTLS, quicClientTLSConfig(), slog.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close()
-
-	pcGood, err := net.ListenPacket("udp", good)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ep.AddPacketConn(pcGood); err != nil {
-		t.Fatal(err)
-	}
-	pcBad, err := net.ListenPacket("udp", bad)
-	if err == nil {
-		// Rarely bindable; still ok if Add fails or succeeds.
-		_ = ep.AddPacketConn(pcBad)
-	}
-	addrs := ep.LocalAddrs()
-	if len(addrs) < 1 {
-		t.Fatal("expected at least one bound address")
-	}
-}
-
-func TestDialTimeoutViaEndpoint(t *testing.T) {
-	// Short timeout against a documentation-only address that should not accept.
-	serverTLS, err := generateQUICTLSConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep, err := peer.NewEndpoint(serverTLS, quicClientTLSConfig(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close()
-	if err := ep.AddPacketConn(pc); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err = ep.Dial(ctx, "192.0.2.1:9")
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected dial error")
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("dial took %v; expected fail within ~timeout", elapsed)
-	}
-	// Some platforms fail immediately (EINVAL); others time out. Both are fine
-	// as long as dial does not hang. Soft-fail classification is covered separately.
-}
-
-func TestDialClosedPortFailsQuickly(t *testing.T) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-
-	serverTLS, err := generateQUICTLSConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep, err := peer.NewEndpoint(serverTLS, quicClientTLSConfig(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close()
-	if err := ep.AddPacketConn(pc2); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err = ep.Dial(ctx, addr)
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected dial error")
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("closed-port dial took %v", elapsed)
-	}
-	if !isDialSoftFail(fmt.Errorf("%w: %w", errDial, err)) {
-		t.Fatalf("expected soft fail for closed-port dial: %v", err)
-	}
-}
-
 func TestNewAppliesDefaultDialTimeout(t *testing.T) {
 	dir := t.TempDir()
 	d, err := New(Config{Dir: dir, NetMode: NetModePlain})
@@ -899,42 +773,6 @@ func TestNewAppliesDefaultTombstoneTTL(t *testing.T) {
 	}
 	if d.cfg.TombstoneTTL != DefaultTombstoneTTL {
 		t.Fatalf("TombstoneTTL=%v want %v", d.cfg.TombstoneTTL, DefaultTombstoneTTL)
-	}
-	if DefaultTombstoneTTL != index.DefaultTombstoneTTL {
-		t.Fatalf("daemon.DefaultTombstoneTTL=%v != index.DefaultTombstoneTTL=%v", DefaultTombstoneTTL, index.DefaultTombstoneTTL)
-	}
-}
-
-func TestIsDialSoftFail(t *testing.T) {
-	dialWrap := func(err error) error {
-		return fmt.Errorf("%w: %w", errDial, err)
-	}
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "nil", err: nil, want: false},
-		{name: "dial timeout", err: dialWrap(context.DeadlineExceeded), want: true},
-		{name: "dial os deadline", err: dialWrap(os.ErrDeadlineExceeded), want: true},
-		{name: "dial refused", err: dialWrap(syscall.ECONNREFUSED), want: true},
-		{name: "dial host unreach", err: dialWrap(syscall.EHOSTUNREACH), want: true},
-		{name: "dial net unreach", err: dialWrap(syscall.ENETUNREACH), want: true},
-		{name: "dial conn aborted", err: dialWrap(syscall.ECONNABORTED), want: true},
-		{name: "dial conn reset", err: dialWrap(syscall.ECONNRESET), want: true},
-		{name: "dial canceled", err: dialWrap(context.Canceled), want: false},
-		{name: "mid-session deadline", err: fmt.Errorf("hello response: %w", context.DeadlineExceeded), want: false},
-		{name: "mid-session refused", err: fmt.Errorf("hello response: %w", syscall.ECONNREFUSED), want: false},
-		{name: "plain timeout without dial", err: context.DeadlineExceeded, want: false},
-		{name: "plain refused without dial", err: syscall.ECONNREFUSED, want: false},
-		{name: "other dial error", err: dialWrap(fmt.Errorf("weird")), want: false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isDialSoftFail(tc.err); got != tc.want {
-				t.Fatalf("isDialSoftFail(%v)=%v want %v", tc.err, got, tc.want)
-			}
-		})
 	}
 }
 

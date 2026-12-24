@@ -2,10 +2,8 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
-	"os"
 	"time"
 
 	"deedles.dev/tailsync/internal/delta"
@@ -13,10 +11,6 @@ import (
 	"deedles.dev/tailsync/internal/peer"
 	"deedles.dev/tailsync/internal/proto"
 )
-
-// errUnexpectedMsgType is returned for protocol message types this node does not
-// handle. It is fatal for the stream (confused peer).
-var errUnexpectedMsgType = errors.New("unexpected message type")
 
 func (d *Daemon) setConnDeadline(conn net.Conn, ctx context.Context) {
 	deadline := time.Now().Add(5 * time.Minute)
@@ -26,59 +20,38 @@ func (d *Daemon) setConnDeadline(conn net.Conn, ctx context.Context) {
 	_ = conn.SetDeadline(deadline)
 }
 
-// onPeerStream is the peer.Manager callback for inbound application streams.
-// Hello is connection-scoped (handled by peer package); first is already decoded
-// (Ping is handled in the peer package and never reaches here).
-// Invoked from a per-stream goroutine in the peer session.
+// onPeerStream serves one inbound op stream on an established peer session.
+// Hello is connection-scoped and Ping is answered in the peer package, so
+// first is Notify, ManifestReq, FileReq, or DeltaReq.
 //
 // streamWG here is intentional and distinct from Session.streamWG: the session
 // Wait drains dispatch; this Wait (after mesh close) keeps Root/index live for
 // finishing serve work.
-func (d *Daemon) onPeerStream(ctx context.Context, s *peer.Session, first proto.Message, stream net.Conn) {
+func (d *Daemon) onPeerStream(ctx context.Context, s *peer.Session, first proto.Message, conn net.Conn) {
 	d.streamWG.Add(1)
 	defer d.streamWG.Done()
-	d.handleStream(ctx, s, first, stream)
-}
-
-// handleStream serves one inbound op stream on an established peer session.
-//
-// first defines the op: Notify, ManifestReq, FileReq, DeltaReq (and optionally
-// Ping if a peer package path is bypassed in tests).
-//
-// Closes conn on return. When invoked via OnStream, the peer package also
-// closes after the handler returns; double-close is safe (idempotent).
-func (d *Daemon) handleStream(ctx context.Context, s *peer.Session, first proto.Message, conn net.Conn) {
 	defer conn.Close()
 	d.setConnDeadline(conn, ctx)
 	// Trust session identity only (Hello NodeID), never message header overrides.
-	remote := ""
-	if s != nil {
-		remote = s.NodeID()
-	}
+	remote := s.NodeID()
 
 	switch first.Header.Type {
 	case proto.TypeNotify:
 		d.onNotify(remote, first.Header.Entries)
 		_ = proto.Encode(conn, proto.NewNotifyOK(d.nodeID, d.cfg.Port))
 		d.log.Debug("inbound notify", "peer", remote, "hints", len(first.Header.Entries))
-		return
-
-	case proto.TypePing:
-		_ = proto.Encode(conn, proto.NewPong())
-		return
 
 	case proto.TypeManifestReq, proto.TypeFileReq, proto.TypeDeltaReq:
 		// Cap concurrent heavy serve ops (same budget as pull streams).
-		if err := d.acquireServeSlot(ctx); err != nil {
+		if err := d.serveSem.acquire(ctx); err != nil {
 			_ = proto.Encode(conn, proto.NewError("server busy"))
 			return
 		}
-		defer d.releaseServeSlot()
+		defer d.serveSem.release()
 		if err := d.serveMsg(ctx, conn, first); err != nil {
 			d.log.Debug("serve message", "peer", remote, "type", first.Header.Type, "err", err)
 			_ = proto.Encode(conn, proto.NewError(err.Error()))
 		}
-		return
 
 	default:
 		d.log.Debug("unexpected stream op", "peer", remote, "type", first.Header.Type)
@@ -86,36 +59,25 @@ func (d *Daemon) handleStream(ctx context.Context, s *peer.Session, first proto.
 	}
 }
 
-// acquireServeSlot limits concurrent inbound serve work (manifest/file/delta).
-func (d *Daemon) acquireServeSlot(ctx context.Context) error {
-	if d.serveSem == nil {
-		return nil
-	}
+// semaphore caps concurrent work; its capacity is the limit.
+type semaphore chan struct{}
+
+func (s semaphore) acquire(ctx context.Context) error {
 	select {
-	case d.serveSem <- struct{}{}:
+	case s <- struct{}{}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (d *Daemon) releaseServeSlot() {
-	if d.serveSem == nil {
-		return
-	}
-	select {
-	case <-d.serveSem:
-	default:
-	}
-}
+func (s semaphore) release() { <-s }
 
 func (d *Daemon) serveMsg(ctx context.Context, conn net.Conn, msg proto.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	switch msg.Header.Type {
-	case proto.TypePing:
-		return proto.Encode(conn, proto.NewPong())
 	case proto.TypeManifestReq:
 		return proto.Encode(conn, proto.NewManifest(d.idx.Manifest()))
 	case proto.TypeFileReq:
@@ -123,7 +85,7 @@ func (d *Daemon) serveMsg(ctx context.Context, conn net.Conn, msg proto.Message)
 	case proto.TypeDeltaReq:
 		return d.serveDelta(ctx, conn, msg.Header.Path, msg.Header.Hash, msg.Header.BlockSize, msg.Payload)
 	default:
-		return fmt.Errorf("%w %q", errUnexpectedMsgType, msg.Header.Type)
+		return fmt.Errorf("unexpected message type %q", msg.Header.Type)
 	}
 }
 
@@ -135,19 +97,15 @@ func (d *Daemon) checkFileSize(path string, size int64) error {
 }
 
 // readFileLimited reads a file under the sync root after checking size against MaxFileBytes.
-func (d *Daemon) readFileLimited(rel string) ([]byte, os.FileInfo, error) {
+func (d *Daemon) readFileLimited(rel string) ([]byte, error) {
 	fi, err := d.root.Stat(rel)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := d.checkFileSize(rel, fi.Size()); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	data, err := d.root.ReadFile(rel)
-	if err != nil {
-		return nil, nil, err
-	}
-	return data, fi, nil
+	return d.root.ReadFile(rel)
 }
 
 // serveEntry returns a live index entry after validating path. It refuses the
@@ -155,7 +113,7 @@ func (d *Daemon) readFileLimited(rel string) ([]byte, os.FileInfo, error) {
 // last scan, so clients fail fast instead of transferring stale bytes.
 // The returned path is the cleaned relative form used for Root I/O.
 func (d *Daemon) serveEntry(ctx context.Context, rel string) (index.Entry, string, error) {
-	rel, err := d.relPath(rel)
+	rel, err := index.CleanRel(rel)
 	if err != nil {
 		return index.Entry{}, "", err
 	}
@@ -229,15 +187,7 @@ func (d *Daemon) serveDelta(ctx context.Context, conn net.Conn, rel string, want
 			return err
 		}
 	}
-	del, err := delta.EncodeBytes(data, sig)
-	if err != nil {
-		return err
-	}
-	raw, err := delta.MarshalDelta(del)
-	if err != nil {
-		return err
-	}
-	return proto.Encode(conn, proto.NewDelta(rel, e, raw))
+	return proto.Encode(conn, proto.NewDelta(rel, e, delta.MarshalDelta(delta.Encode(data, sig))))
 }
 
 func validateBlockSize(bs int) error {

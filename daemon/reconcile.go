@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"deedles.dev/tailsync/internal/index"
-	"deedles.dev/tailsync/internal/scan"
 )
 
 // reconcile scans the sync tree, applies peer-visible local index updates, and
@@ -15,20 +14,19 @@ import (
 // driven only by remote applies does not set changed (avoids notify thrash after
 // remote apply writes files that fire FS events). hints lists applied entries
 // for soft notify (path/hash/updated_at); may be empty when unchanged.
-func (d *Daemon) reconcile(ctx context.Context) (changed bool, hints []index.ManifestEntry, err error) {
+func (d *Daemon) reconcile(ctx context.Context) (changed bool, hints []index.Entry, err error) {
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
 
-	res, err := scan.Scan(ctx, d.root, d.idx, nil)
+	changes, err := d.idx.Scan(ctx, d.root, time.Now())
 	if err != nil {
 		return false, nil, err
 	}
-	if len(res.Changes) > 0 {
-		for _, c := range res.Changes {
-			d.log.Info("local change", "kind", c.Kind.String(), "path", c.Path)
-		}
+	for _, c := range changes {
+		d.log.Info("local change", "kind", string(c.Kind), "path", c.Entry.Path)
 	}
-	n, hints := scan.Apply(d.idx, res)
+	hints = d.idx.Apply(changes)
+	n := len(hints)
 
 	gc := 0
 	if removed := d.idx.GCTombstones(time.Now(), d.cfg.TombstoneTTL); removed > 0 {

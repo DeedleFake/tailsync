@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,52 +67,20 @@ func (t *notifyTracker) gcLocked(now time.Time) {
 	}
 }
 
-// freeLocked reports whether k is neither successfully seen nor in-flight.
-// Caller must hold t.mu (and should have gc'd with now).
-func (t *notifyTracker) freeLocked(k contentKey, now time.Time) bool {
-	if at, ok := t.seen[k]; ok && now.Sub(at) <= notifySeenTTL {
-		return false
-	}
-	if _, ok := t.inflight[k]; ok {
-		return false
-	}
-	return true
-}
-
-// pending is test-only: returns hints not yet confirmed and not currently
-// claimed (read-only; does not claim). Production paths use claim only.
-func (t *notifyTracker) pending(hints []index.ManifestEntry) []index.ManifestEntry {
-	if t == nil {
-		return hints
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := time.Now()
-	t.gcLocked(now)
-	var out []index.ManifestEntry
-	for _, h := range hints {
-		if t.freeLocked(contentKeyFrom(h), now) {
-			out = append(out, h)
-		}
-	}
-	return out
-}
-
 // claim returns hints that are neither seen nor already in-flight, and marks
 // them in-flight so a concurrent scheduleNotify cannot double-fan-out the same
 // keys. Caller must confirm (mark) or release after the batch finishes.
-func (t *notifyTracker) claim(hints []index.ManifestEntry) []index.ManifestEntry {
-	if t == nil {
-		return hints
-	}
+func (t *notifyTracker) claim(hints []index.Entry) []index.Entry {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
 	t.gcLocked(now)
-	var out []index.ManifestEntry
+	var out []index.Entry
 	for _, h := range hints {
 		k := contentKeyFrom(h)
-		if !t.freeLocked(k, now) {
+		_, seen := t.seen[k]
+		_, inflight := t.inflight[k]
+		if seen || inflight {
 			continue
 		}
 		t.inflight[k] = struct{}{}
@@ -123,12 +90,8 @@ func (t *notifyTracker) claim(hints []index.ManifestEntry) []index.ManifestEntry
 }
 
 // mark records keys as successfully notified and clears in-flight claims.
-//
-// Called after the first successful notify for a claimed batch: marks the whole
-// claim set (not per-peer). Remaining candidates may miss this advertisement;
-// SyncInterval pull is the correctness backstop.
-func (t *notifyTracker) mark(hints []index.ManifestEntry) {
-	if t == nil || len(hints) == 0 {
+func (t *notifyTracker) mark(hints []index.Entry) {
+	if len(hints) == 0 {
 		return
 	}
 	t.mu.Lock()
@@ -143,8 +106,8 @@ func (t *notifyTracker) mark(hints []index.ManifestEntry) {
 }
 
 // release drops in-flight claims without marking seen (batch had no success).
-func (t *notifyTracker) release(hints []index.ManifestEntry) {
-	if t == nil || len(hints) == 0 {
+func (t *notifyTracker) release(hints []index.Entry) {
+	if len(hints) == 0 {
 		return
 	}
 	t.mu.Lock()
@@ -154,35 +117,21 @@ func (t *notifyTracker) release(hints []index.ManifestEntry) {
 	}
 }
 
-// scheduleNotify fans out best-effort notifies to connected peer sessions.
-// Does not block the caller on peer I/O (fire-and-forget). Hints may be empty
-// (wake-only). Returns true when at least one notify goroutine was scheduled.
-//
-// Content keys are claimed while a fan-out is in flight. The first successful
-// Notify marks the whole claim set as seen. If every stream fails, claims are
-// released so a later schedule can retry. Correctness does not depend on notify
-// delivery; SyncInterval pull is the backstop.
-func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.ManifestEntry) bool {
+// scheduleNotify fans out best-effort notifies to connected peer sessions
+// without blocking on peer I/O. Hints may be empty (wake-only). Returns true
+// when at least one notify goroutine was scheduled. See notifyTracker for how
+// hint keys are claimed, marked, and released.
+func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 	if ctx.Err() != nil || d.mesh == nil {
 		return false
 	}
-	snap := d.mesh.Snapshot()
-	var sessions []*peer.Session
-	for _, info := range snap {
-		if !info.Healthy {
-			continue
-		}
-		s := d.mesh.Session(info.NodeID)
-		if s != nil && s.Healthy() {
-			sessions = append(sessions, s)
-		}
-	}
+	sessions := d.mesh.Sessions()
 	if len(sessions) == 0 {
 		// Do not claim/mark keys: no peer could have been reached.
 		return false
 	}
 
-	var toSend []index.ManifestEntry
+	var toSend []index.Entry
 	if len(hints) > 0 {
 		toSend = d.notifySeen.claim(hints)
 		// When all keys already confirmed or in-flight, skip to avoid storms.
@@ -237,10 +186,7 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.ManifestEntry
 // OpenStream hard failures Invalidate inside peer.Session; mid-stream Encode
 // failures Invalidate here so a half-dead session is not left until heartbeat.
 // Soft open/timeout (15s) remains non-fatal for the session.
-func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []index.ManifestEntry) error {
-	if sess == nil || sess.Closed() {
-		return net.ErrClosed
-	}
+func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []index.Entry) error {
 	nctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	conn, err := sess.OpenStream(nctx)
@@ -268,7 +214,7 @@ func (d *Daemon) notifySession(ctx context.Context, sess *peer.Session, hints []
 // onNotify handles an inbound TypeNotify: content-dedupe, schedule a pull.
 // Never commits index state from notify hints. Session membership is owned by
 // the peer roster (the sender is already connected).
-func (d *Daemon) onNotify(remoteNode string, hints []index.ManifestEntry) {
+func (d *Daemon) onNotify(remoteNode string, hints []index.Entry) {
 	// If no hinted version would win LWW (including meta-only UpdatedAt/mode/mtime),
 	// ignore (no pull, no re-notify).
 	if len(hints) > 0 && d.alreadyHaveAll(hints) {
@@ -283,7 +229,7 @@ func (d *Daemon) onNotify(remoteNode string, hints []index.ManifestEntry) {
 // alreadyHaveAll reports whether every hint is fully covered by the local index
 // under the same LWW total order used by apply: if any remote hint would win
 // (content, tombstone, or meta-only), a pull is still needed.
-func (d *Daemon) alreadyHaveAll(hints []index.ManifestEntry) bool {
+func (d *Daemon) alreadyHaveAll(hints []index.Entry) bool {
 	for _, h := range hints {
 		local, ok := d.idx.Get(h.Path)
 		if !ok {

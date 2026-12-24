@@ -1,35 +1,16 @@
 package peer
 
 import (
-	"fmt"
+	"maps"
+	"slices"
 	"sync"
-	"time"
-)
-
-// SessionInfo is a snapshot of a connected peer (safe for callers without locks).
-type SessionInfo struct {
-	NodeID  string
-	Addr    string // dial-back host:port when known
-	Dialer  bool   // true if we initiated the connection
-	Healthy bool
-	Since   time.Time
-	Remote  string // raw remote UDP address
-}
-
-// installResult is the outcome of trying to install a session in the roster.
-type installResult int
-
-const (
-	installAccepted installResult = iota
-	installRejected               // keep existing healthy; discard new
-	installReplaced               // new replaced unhealthy or lost-race existing
 )
 
 // Roster maps nodeID → at most one live Session. Concurrent dials and accepts
 // are coordinated with deterministic node-ID race rules.
 type Roster struct {
 	mu       sync.Mutex
-	sessions map[string]*Session // nodeID → session
+	sessions map[string]*Session
 }
 
 // NewRoster returns an empty roster.
@@ -37,16 +18,15 @@ func NewRoster() *Roster {
 	return &Roster{sessions: make(map[string]*Session)}
 }
 
-// Snapshot returns a copy of connected session metadata.
-func (r *Roster) Snapshot() []SessionInfo {
+// Healthy returns the healthy sessions.
+func (r *Roster) Healthy() []*Session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]SessionInfo, 0, len(r.sessions))
+	var out []*Session
 	for _, s := range r.sessions {
-		if s == nil {
-			continue
+		if s.Healthy() {
+			out = append(out, s)
 		}
-		out = append(out, s.info())
 	}
 	return out
 }
@@ -62,40 +42,16 @@ func (r *Roster) Get(nodeID string) *Session {
 	return s
 }
 
-// Len returns the number of tracked sessions (may include closing).
-func (r *Roster) Len() int {
+// HasAddr reports whether a healthy session uses dial address addr.
+func (r *Roster) HasAddr(addr string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.sessions)
-}
-
-// ConnectedAddrs returns dial addresses of healthy sessions.
-func (r *Roster) ConnectedAddrs() map[string]struct{} {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make(map[string]struct{})
 	for _, s := range r.sessions {
-		if s == nil || s.Closed() || !s.Healthy() {
-			continue
-		}
-		if a := s.Addr(); a != "" {
-			out[a] = struct{}{}
+		if s.Healthy() && s.addr == addr {
+			return true
 		}
 	}
-	return out
-}
-
-// ConnectedNodeIDs returns node IDs with a non-closed session.
-func (r *Roster) ConnectedNodeIDs() map[string]struct{} {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make(map[string]struct{}, len(r.sessions))
-	for id, s := range r.sessions {
-		if s != nil && !s.Closed() {
-			out[id] = struct{}{}
-		}
-	}
-	return out
+	return false
 }
 
 // Install attempts to register sess for its NodeID.
@@ -106,35 +62,19 @@ func (r *Roster) ConnectedNodeIDs() map[string]struct{} {
 //   - Existing healthy → reject new (AlreadyConnected), unless simultaneous-dial
 //     race: keep the connection initiated by the lexicographically smaller node ID
 //
-// On replace, the previous session is Closed asynchronously by the caller via
-// the returned old session pointer.
-func (r *Roster) Install(sess *Session) (result installResult, old *Session) {
-	if sess == nil || sess.NodeID() == "" {
-		return installRejected, nil
+// On replace, the caller must Close the returned old session.
+func (r *Roster) Install(sess *Session) (ok bool, old *Session) {
+	if sess.nodeID == "" {
+		return false, nil
 	}
-	id := sess.NodeID()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	cur := r.sessions[id]
-	if cur == nil || cur.Closed() {
-		r.sessions[id] = sess
-		if cur != nil {
-			return installReplaced, cur
-		}
-		return installAccepted, nil
+	cur := r.sessions[sess.nodeID]
+	if cur != nil && cur.Healthy() && !preferNewSession(sess, cur) {
+		return false, nil
 	}
-	if !cur.Healthy() {
-		r.sessions[id] = sess
-		return installReplaced, cur
-	}
-
-	// Existing healthy: simultaneous-dial race or redundant conn.
-	if preferNewSession(sess, cur) {
-		r.sessions[id] = sess
-		return installReplaced, cur
-	}
-	return installRejected, nil
+	r.sessions[sess.nodeID] = sess
+	return true, cur
 }
 
 // PreferredDialer returns the node ID that should initiate the connection
@@ -148,35 +88,26 @@ func PreferredDialer(localID, remoteID string) string {
 // same peer. Prefer the connection dialed by the smaller node ID (consistent on
 // both sides). If dialer roles match, keep existing.
 func preferNewSession(newS, cur *Session) bool {
-	// Local and remote IDs are the same pair on both ends.
-	local := newS.localID
-	remote := newS.NodeID()
-	if local == "" || remote == "" {
+	if newS.localID == "" || newS.nodeID == "" {
 		return false
 	}
-	preferred := PreferredDialer(local, remote)
-	newDialer := dialerNodeID(newS)
-	curDialer := dialerNodeID(cur)
-	return newDialer == preferred && curDialer != preferred
+	preferred := PreferredDialer(newS.localID, newS.nodeID)
+	return dialerNodeID(newS) == preferred && dialerNodeID(cur) != preferred
 }
 
 func dialerNodeID(s *Session) string {
-	if s.IsDialer() {
+	if s.dialer {
 		return s.localID
 	}
-	return s.NodeID()
+	return s.nodeID
 }
 
 // RemoveIfCurrent removes sess only if it is still the mapped session.
 func (r *Roster) RemoveIfCurrent(sess *Session) bool {
-	if sess == nil {
-		return false
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	id := sess.NodeID()
-	if r.sessions[id] == sess {
-		delete(r.sessions, id)
+	if r.sessions[sess.nodeID] == sess {
+		delete(r.sessions, sess.nodeID)
 		return true
 	}
 	return false
@@ -185,21 +116,10 @@ func (r *Roster) RemoveIfCurrent(sess *Session) bool {
 // CloseAll closes and clears every session.
 func (r *Roster) CloseAll() {
 	r.mu.Lock()
-	all := make([]*Session, 0, len(r.sessions))
-	for _, s := range r.sessions {
-		all = append(all, s)
-	}
-	r.sessions = make(map[string]*Session)
+	all := slices.Collect(maps.Values(r.sessions))
+	clear(r.sessions)
 	r.mu.Unlock()
 	for _, s := range all {
-		if s != nil {
-			s.Close()
-		}
+		s.Close()
 	}
-}
-
-// String for debugging.
-func (r *Roster) String() string {
-	snap := r.Snapshot()
-	return fmt.Sprintf("roster(%d peers)", len(snap))
 }

@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -165,7 +167,6 @@ func (d *Daemon) newMesh() (*peer.Manager, error) {
 		NodeID:               d.nodeID,
 		Port:                 d.cfg.Port,
 		ServerTLS:            d.quicTLS,
-		ClientTLS:            quicClientTLSConfig(),
 		Logger:               d.log,
 		DiscoveryConcurrency: d.cfg.DiscoveryConcurrency,
 		DialTimeout:          d.cfg.DialTimeout,
@@ -224,8 +225,8 @@ func (d *Daemon) verifyPeerNodeID(ctx context.Context, remoteAddr, claimed strin
 // the cache is empty (first Hello before a discovery refresh, or pin-only
 // Peers with no listPeers). Does not re-fetch Self when a gate is already stored.
 func (d *Daemon) meshGateForHello(ctx context.Context, lc *local.Client) (meshGate, error) {
-	if g, ok := d.loadMeshGate(); ok {
-		return g, nil
+	if g := d.meshGate.Load(); g != nil {
+		return *g, nil
 	}
 	st, err := lc.StatusWithoutPeers(ctx)
 	if err != nil {
@@ -238,31 +239,8 @@ func (d *Daemon) meshGateForHello(ctx context.Context, lc *local.Client) (meshGa
 	if err != nil {
 		return meshGate{}, err
 	}
-	d.storeMeshGate(g)
+	d.meshGate.Store(&g)
 	return g, nil
-}
-
-func (d *Daemon) storeMeshGate(g meshGate) {
-	d.meshGateMu.Lock()
-	d.meshGate = g
-	d.hasMeshGate = true
-	d.meshGateMu.Unlock()
-}
-
-func (d *Daemon) clearMeshGate() {
-	d.meshGateMu.Lock()
-	d.hasMeshGate = false
-	d.meshGate = meshGate{}
-	d.meshGateMu.Unlock()
-}
-
-func (d *Daemon) loadMeshGate() (meshGate, bool) {
-	d.meshGateMu.RLock()
-	defer d.meshGateMu.RUnlock()
-	if !d.hasMeshGate {
-		return meshGate{}, false
-	}
-	return d.meshGate, true
 }
 
 // localClient returns the LocalAPI client for host or tsnet mode.
@@ -322,37 +300,65 @@ func claimedMatchesWhoIs(claimed string, who *apitype.WhoIsResponse) bool {
 	return false
 }
 
-func (d *Daemon) listenPlain(ctx context.Context) error {
-	host := d.cfg.ListenHost
-	addr := net.JoinHostPort(host, strconv.Itoa(d.cfg.Port))
-	if d.cfg.Hostname != "" {
-		d.nodeID = d.cfg.Hostname
-	}
-	if d.nodeID == "" {
-		d.nodeID = d.cfg.Hostname
-	}
-
-	pc, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		return fmt.Errorf("listen udp %s: %w", addr, err)
-	}
-
+// startMesh builds the peer manager, binds each address with listen, and
+// starts the manager. Addresses that fail to bind are skipped with a warning.
+func (d *Daemon) startMesh(ctx context.Context, kind string, addrs []string, listen func(string) (net.PacketConn, error)) (bound, skipped []string, err error) {
 	m, err := d.newMesh()
 	if err != nil {
-		_ = pc.Close()
-		return err
+		return nil, nil, err
 	}
-	if err := m.AddPacketConn(pc); err != nil {
+	if s := d.server; s != nil {
+		// Name resolution via LocalAPI (MagicDNS), not system DNS.
+		m.ResolveAddr = func(ctx context.Context, addr string) (net.Addr, error) {
+			return resolveTSNetUDPAddr(ctx, s, addr)
+		}
+	}
+	var errs []error
+	for _, a := range addrs {
+		pc, err := listen(a)
+		if err == nil {
+			err = m.AddPacketConn(pc)
+		}
+		if err != nil {
+			skipped = append(skipped, a)
+			errs = append(errs, err)
+			continue
+		}
+		bound = append(bound, a)
+	}
+	if len(bound) == 0 {
 		_ = m.Close()
-		return fmt.Errorf("mesh add packet conn: %w", err)
+		return nil, skipped, errors.Join(errs...)
+	}
+	for _, a := range skipped {
+		d.log.Warn("could not bind "+kind+" address; continuing with others", "addr", a)
 	}
 	m.Start(ctx)
 	d.mesh = m
-	d.log.Info("listening (plain QUIC)", "addrs", m.Endpoint().LocalAddrs(), "mode", NetModePlain.String())
+	return bound, skipped, nil
+}
+
+func listenUDP(addr string) (net.PacketConn, error) { return net.ListenPacket("udp", addr) }
+
+func (d *Daemon) listenPlain(ctx context.Context) error {
+	d.nodeID = cmp.Or(d.cfg.Hostname, d.nodeID)
+	addr := net.JoinHostPort(d.cfg.ListenHost, strconv.Itoa(d.cfg.Port))
+	if _, _, err := d.startMesh(ctx, "plain", []string{addr}, listenUDP); err != nil {
+		return fmt.Errorf("listen udp %s: %w", addr, err)
+	}
+	d.log.Info("listening (plain QUIC)", "addrs", d.mesh.Endpoint().LocalAddrs(), "mode", NetModePlain.String())
 	return nil
 }
 
-func (d *Daemon) listenTSNet(ctx context.Context) error {
+// selfIPs returns the local Tailscale IPs from status.
+func selfIPs(st *ipnstate.Status) []netip.Addr {
+	if st.Self != nil && len(st.Self.TailscaleIPs) > 0 {
+		return st.Self.TailscaleIPs
+	}
+	return st.TailscaleIPs
+}
+
+func (d *Daemon) listenTSNet(ctx context.Context) (err error) {
 	tsnetDir := filepath.Join(d.cfg.StateDir, "tsnet")
 	if err := os.MkdirAll(tsnetDir, 0o700); err != nil {
 		return fmt.Errorf("create tsnet state dir: %w", err)
@@ -378,47 +384,40 @@ func (d *Daemon) listenTSNet(ctx context.Context) error {
 		},
 	}
 	d.server = s
-
-	// Watch for interactive login URLs while Up blocks on Running.
-	// Cancel and join before Close/continue so LocalClient use and OnAuthURL
-	// cannot race tsnet shutdown or fire after bring-up completes.
-	var (
-		watchCancel context.CancelFunc
-		watchDone   chan struct{}
-	)
-	stopAuthWatch := func() {
-		if watchCancel != nil {
-			watchCancel()
+	defer func() {
+		if err != nil {
+			d.setInjectNetChange(nil)
+			_ = s.Close()
+			d.server = nil
 		}
-		if watchDone != nil {
+	}()
+
+	// Watch for interactive login URLs while Up blocks on Running. Join the
+	// watcher before continuing so LocalClient use and OnAuthURL cannot race
+	// tsnet shutdown or fire after bring-up completes.
+	stopAuthWatch := func() {}
+	if d.cfg.OnAuthURL != nil {
+		watchCtx, cancel := context.WithCancel(ctx)
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			d.watchTSNetAuthURL(watchCtx, s, newAuthURLTracker(d.cfg.OnAuthURL))
+		}()
+		stopAuthWatch = func() {
+			cancel()
 			<-watchDone
 		}
 	}
-	if d.cfg.OnAuthURL != nil {
-		watchCtx, cancel := context.WithCancel(ctx)
-		watchCancel = cancel
-		watchDone = make(chan struct{})
-		tracker := newAuthURLTracker(d.cfg.OnAuthURL)
-		go func() {
-			defer close(watchDone)
-			d.watchTSNetAuthURL(watchCtx, s, tracker)
-		}()
-	}
-
-	if _, err := s.Up(ctx); err != nil {
-		stopAuthWatch()
-		_ = s.Close()
-		d.server = nil
+	_, err = s.Up(ctx)
+	stopAuthWatch()
+	if err != nil {
 		return fmt.Errorf("tsnet up: %w", err)
 	}
-	stopAuthWatch()
 
-	// Enable Android (and other hosts) to inject netmon events after route
-	// updates. Capture InjectEvent under netMu; clear before Close so concurrent
-	// InjectNetworkChange either runs on a live monitor or no-ops.
-	// Catch-up InjectEvent re-reads the host snapshot: mid-Up NotifyNetworkChange
-	// is a no-op while injectNetChange is still nil, and NetMon may have polled
-	// an older list during Up.
+	// Let Android (and other hosts) inject netmon events after route updates.
+	// The catch-up InjectEvent re-reads the host snapshot: a mid-Up
+	// NotifyNetworkChange is a no-op while injectNetChange is still nil, and
+	// NetMon may have polled an older list during Up.
 	if mon, ok := s.Sys().NetMon.GetOK(); ok && mon != nil {
 		d.setInjectNetChange(mon.InjectEvent)
 		mon.InjectEvent()
@@ -427,81 +426,28 @@ func (d *Daemon) listenTSNet(ctx context.Context) error {
 	// tsnet.ListenPacket requires a concrete IP (not ":port"). Prefer Self IPs.
 	lc, err := s.LocalClient()
 	if err != nil {
-		d.setInjectNetChange(nil)
-		_ = s.Close()
-		d.server = nil
 		return fmt.Errorf("tsnet local client: %w", err)
 	}
 	st, err := lc.Status(ctx)
 	if err != nil {
-		d.setInjectNetChange(nil)
-		_ = s.Close()
-		d.server = nil
 		return fmt.Errorf("tsnet status: %w", err)
 	}
-	var ips []netip.Addr
-	if st.Self != nil && len(st.Self.TailscaleIPs) > 0 {
-		ips = st.Self.TailscaleIPs
-	} else if len(st.TailscaleIPs) > 0 {
-		ips = st.TailscaleIPs
-	}
+	ips := selfIPs(st)
 	if len(ips) == 0 {
-		d.setInjectNetChange(nil)
-		_ = s.Close()
-		d.server = nil
 		return fmt.Errorf("tsnet: no Tailscale IPs after up")
 	}
-
-	g, err := newMeshGate(meshIdentityFromPeerStatus(st.Self), d.cfg.MeshTag)
-	if err != nil {
-		d.setInjectNetChange(nil)
-		_ = s.Close()
-		d.server = nil
+	if _, err := d.refreshMeshGateFromSelf(st.Self); err != nil {
 		return err
 	}
-	d.storeMeshGate(g)
-
 	d.nodeID = d.cfg.Hostname
 
-	m, err := d.newMesh()
-	if err != nil {
-		d.setInjectNetChange(nil)
-		_ = s.Close()
-		d.server = nil
-		return err
-	}
-	// Name resolution via LocalAPI (MagicDNS), not system DNS.
-	m.ResolveAddr = func(ctx context.Context, addr string) (net.Addr, error) {
-		return resolveTSNetUDPAddr(ctx, s, addr)
-	}
-
 	addrs := bindAddrsFromTailscaleIPs(ips, d.cfg.Port)
-	var bound, skipped []string
-	for _, a := range addrs {
-		pc, err := s.ListenPacket("udp", a)
-		if err != nil {
-			skipped = append(skipped, a)
-			continue
-		}
-		if err := m.AddPacketConn(pc); err != nil {
-			_ = pc.Close()
-			skipped = append(skipped, a)
-			continue
-		}
-		bound = append(bound, a)
+	bound, skipped, err := d.startMesh(ctx, "tsnet", addrs, func(a string) (net.PacketConn, error) {
+		return s.ListenPacket("udp", a)
+	})
+	if err != nil {
+		return fmt.Errorf("tsnet quic listen failed on all addresses %v: %w", addrs, err)
 	}
-	if len(bound) == 0 {
-		_ = m.Close()
-		d.setInjectNetChange(nil)
-		_ = s.Close()
-		d.server = nil
-		return fmt.Errorf("tsnet quic listen failed on all addresses %v", addrs)
-	}
-	for _, a := range skipped {
-		d.log.Warn("could not bind tsnet address; continuing with others", "addr", a)
-	}
-	m.Start(ctx)
-	d.mesh = m
 	d.log.Info("listening on tailnet (tsnet QUIC)",
 		"addrs", bound,
 		"skipped", skipped,
@@ -553,14 +499,7 @@ func (d *Daemon) listenHost(ctx context.Context) error {
 	if st.BackendState != "" && st.BackendState != "Running" {
 		return fmt.Errorf("tailscaled is not running (state %q); start Tailscale or use -tsnet / -plain", st.BackendState)
 	}
-
-	var ips []netip.Addr
-	if st.Self != nil && len(st.Self.TailscaleIPs) > 0 {
-		ips = st.Self.TailscaleIPs
-	} else if len(st.TailscaleIPs) > 0 {
-		ips = st.TailscaleIPs
-	}
-	addrs := bindAddrsFromTailscaleIPs(ips, d.cfg.Port)
+	addrs := bindAddrsFromTailscaleIPs(selfIPs(st), d.cfg.Port)
 	if len(addrs) == 0 {
 		return fmt.Errorf("no Tailscale IPs on this node; is tailscaled logged in? use -tsnet or -plain as alternatives")
 	}
@@ -573,40 +512,13 @@ func (d *Daemon) listenHost(ctx context.Context) error {
 	d.nodeID = id
 	d.cfg.Hostname = id
 
-	g, err := newMeshGate(meshIdentityFromPeerStatus(st.Self), d.cfg.MeshTag)
-	if err != nil {
+	if _, err := d.refreshMeshGateFromSelf(st.Self); err != nil {
 		return err
 	}
-	d.storeMeshGate(g)
-
-	m, err := d.newMesh()
+	bound, skipped, err := d.startMesh(ctx, "Tailscale", addrs, listenUDP)
 	if err != nil {
-		return err
+		return fmt.Errorf("listen on Tailscale IPs failed for all addresses %v: %w", addrs, err)
 	}
-
-	var bound, skipped []string
-	for _, a := range addrs {
-		pc, err := net.ListenPacket("udp", a)
-		if err != nil {
-			skipped = append(skipped, a)
-			continue
-		}
-		if err := m.AddPacketConn(pc); err != nil {
-			_ = pc.Close()
-			skipped = append(skipped, a)
-			continue
-		}
-		bound = append(bound, a)
-	}
-	if len(bound) == 0 {
-		_ = m.Close()
-		return fmt.Errorf("listen on Tailscale IPs failed for all addresses %v", addrs)
-	}
-	for _, a := range skipped {
-		d.log.Warn("could not bind Tailscale address; continuing with others", "addr", a)
-	}
-	m.Start(ctx)
-	d.mesh = m
 	d.log.Info("listening on host tailnet (QUIC)",
 		"addrs", bound,
 		"skipped", skipped,
@@ -637,7 +549,7 @@ func (d *Daemon) closeNetworkBackend() {
 		d.server = nil
 	}
 	d.local = nil
-	d.clearMeshGate()
+	d.meshGate.Store(nil)
 }
 
 // refreshMeshGateFromSelf compiles and stores the mesh gate from Self.
@@ -646,10 +558,10 @@ func (d *Daemon) closeNetworkBackend() {
 func (d *Daemon) refreshMeshGateFromSelf(self *ipnstate.PeerStatus) (meshGate, error) {
 	g, err := newMeshGate(meshIdentityFromPeerStatus(self), d.cfg.MeshTag)
 	if err != nil {
-		d.clearMeshGate()
+		d.meshGate.Store(nil)
 		return meshGate{}, err
 	}
-	d.storeMeshGate(g)
+	d.meshGate.Store(&g)
 	return g, nil
 }
 
@@ -657,41 +569,25 @@ func (d *Daemon) refreshMeshGateFromSelf(self *ipnstate.PeerStatus) (meshGate, e
 // mesh trust (see peersFromStatus / meshGate). Refreshes the stored mesh gate
 // from Self on each successful status so Hello tracks Self tag/UserID changes.
 func (d *Daemon) listPeers(ctx context.Context) ([]string, error) {
-	switch d.cfg.NetMode {
-	case NetModePlain:
+	if d.cfg.NetMode == NetModePlain || (d.cfg.NetMode == NetModeTSNet && d.server == nil) {
 		return nil, nil
-	case NetModeTSNet:
-		if d.server == nil {
-			return nil, nil
-		}
-		lc, err := d.server.LocalClient()
-		if err != nil {
-			return nil, err
-		}
-		st, err := lc.Status(ctx)
-		if err != nil {
-			return nil, err
-		}
-		g, err := d.refreshMeshGateFromSelf(st.Self)
-		if err != nil {
-			return nil, err
-		}
-		// Also skip by configured tsnet hostname (Self may use a different DNS form).
-		addrs := peersFromStatus(st, d.cfg.Port, g)
-		return filterSelfHostname(addrs, d.cfg.Hostname), nil
-	default: // host
-		lc := d.local
-		if lc == nil {
-			lc = &local.Client{}
-		}
-		st, err := lc.Status(ctx)
-		if err != nil {
-			return nil, err
-		}
-		g, err := d.refreshMeshGateFromSelf(st.Self)
-		if err != nil {
-			return nil, err
-		}
-		return peersFromStatus(st, d.cfg.Port, g), nil
 	}
+	lc, err := d.localClient()
+	if err != nil {
+		return nil, err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	g, err := d.refreshMeshGateFromSelf(st.Self)
+	if err != nil {
+		return nil, err
+	}
+	addrs := peersFromStatus(st, d.cfg.Port, g)
+	if d.cfg.NetMode == NetModeTSNet {
+		// Also skip by configured tsnet hostname (Self may use a different DNS form).
+		addrs = filterSelfHostname(addrs, d.cfg.Hostname)
+	}
+	return addrs, nil
 }

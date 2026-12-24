@@ -10,14 +10,8 @@ import (
 
 func TestIdenticalFileEmptyDeltaCopies(t *testing.T) {
 	data := bytes.Repeat([]byte("abcdefghij"), 500) // 5000 bytes
-	sig, err := delta.SignBytes(data, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := delta.EncodeBytes(data, sig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sig := delta.Sign(data, 64)
+	d := delta.Encode(data, sig)
 	out, err := delta.Apply(data, d)
 	if err != nil {
 		t.Fatal(err)
@@ -51,14 +45,8 @@ func TestPartialChange(t *testing.T) {
 	copy(target, basis)
 	copy(target[4096:8192], bytes.Repeat([]byte("X"), 4096))
 
-	sig, err := delta.SignBytes(basis, 1024)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := delta.EncodeBytes(target, sig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sig := delta.Sign(basis, 1024)
+	d := delta.Encode(target, sig)
 	out, err := delta.Apply(basis, d)
 	if err != nil {
 		t.Fatal(err)
@@ -68,10 +56,7 @@ func TestPartialChange(t *testing.T) {
 	}
 
 	// Delta binary should be smaller than full target for this case.
-	raw, err := delta.MarshalDelta(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := delta.MarshalDelta(d)
 	if len(raw) >= len(target) {
 		t.Logf("warning: delta size %d >= target %d (still correct)", len(raw), len(target))
 	} else {
@@ -81,10 +66,7 @@ func TestPartialChange(t *testing.T) {
 
 func TestNoBasisFullLiteral(t *testing.T) {
 	data := []byte("hello world")
-	d, err := delta.EncodeBytes(data, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := delta.Encode(data, nil)
 	out, err := delta.Apply(nil, d)
 	if err != nil {
 		t.Fatal(err)
@@ -106,14 +88,8 @@ func TestMarshalRoundTrip(t *testing.T) {
 		target[i] ^= 0xff
 	}
 
-	sig, err := delta.SignBytes(basis, 256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sigRaw, err := delta.MarshalSignature(sig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sig := delta.Sign(basis, 256)
+	sigRaw := delta.MarshalSignature(sig)
 	sig2, err := delta.UnmarshalSignature(sigRaw)
 	if err != nil {
 		t.Fatal(err)
@@ -122,14 +98,8 @@ func TestMarshalRoundTrip(t *testing.T) {
 		t.Fatalf("sig roundtrip: %+v vs %+v", sig2, sig)
 	}
 
-	d, err := delta.EncodeBytes(target, sig2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := delta.MarshalDelta(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := delta.Encode(target, sig2)
+	raw := delta.MarshalDelta(d)
 	d2, err := delta.UnmarshalDelta(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -146,14 +116,8 @@ func TestMarshalRoundTrip(t *testing.T) {
 func TestAppendOnly(t *testing.T) {
 	basis := bytes.Repeat([]byte("line\n"), 200)
 	target := append(append([]byte{}, basis...), []byte("extra line\n")...)
-	sig, err := delta.SignBytes(basis, 32)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := delta.EncodeBytes(target, sig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sig := delta.Sign(basis, 32)
+	d := delta.Encode(target, sig)
 	out, err := delta.Apply(basis, d)
 	if err != nil {
 		t.Fatal(err)
@@ -168,14 +132,8 @@ func TestWeakRollConsistency(t *testing.T) {
 	for _, bs := range []int{16, 64, 512, 4096} {
 		basis := bytes.Repeat([]byte{1, 2, 3, 4, 5}, 2000)
 		target := append([]byte{9, 9, 9}, basis...)
-		sig, err := delta.SignBytes(basis, bs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d, err := delta.EncodeBytes(target, sig)
-		if err != nil {
-			t.Fatal(err)
-		}
+		sig := delta.Sign(basis, bs)
+		d := delta.Encode(target, sig)
 		out, err := delta.Apply(basis, d)
 		if err != nil {
 			t.Fatalf("bs=%d apply: %v", bs, err)
