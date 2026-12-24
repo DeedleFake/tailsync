@@ -346,7 +346,7 @@ func New(cfg Config) (*Daemon, error) {
 		cfg.ListenHost = "127.0.0.1"
 	}
 
-	quicTLS, err := generateQUICTLSConfig()
+	quicTLS, err := peer.ServerTLS()
 	if err != nil {
 		return nil, err
 	}

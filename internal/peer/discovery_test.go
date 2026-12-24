@@ -2,10 +2,28 @@ package peer
 
 import (
 	"context"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func testDiscovery(roster *Roster, concurrency int, cands []Candidate, dial func(ctx context.Context, c Candidate) error) *Discovery {
+	return newDiscovery(roster, Config{
+		Logger:               slog.Default(),
+		DiscoveryConcurrency: concurrency,
+		DiscoveryInterval:    time.Hour,
+		DialTimeout:          time.Second,
+		HandshakeTimeout:     time.Second,
+		Candidates:           func(ctx context.Context) []Candidate { return cands },
+	}, dial)
+}
+
+func (d *Discovery) inBackoff(addr string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return time.Now().Before(d.backoff[addr].until)
+}
 
 func TestDiscoveryBackoffDuration(t *testing.T) {
 	if d := discoveryBackoffDuration(1); d != discoveryBackoffBase {
@@ -26,34 +44,22 @@ func TestDiscoveryBackoffDuration(t *testing.T) {
 
 func TestDiscoverySemaphoreReleasedBeforeBackoff(t *testing.T) {
 	// Ensure concurrent dials for different addrs proceed while one is in backoff.
-	roster := NewRoster()
 	var dials atomic.Int32
 	block := make(chan struct{})
 	firstStarted := make(chan struct{})
 
-	d := newDiscovery(roster, DiscoveryConfig{
-		Concurrency: 1, // single in-flight slot
-		Interval:    time.Hour,
-		DialTimeout: time.Second,
-		Candidates: func(ctx context.Context) []Candidate {
-			return []Candidate{{Addr: "a:1"}, {Addr: "b:2"}}
-		},
-		DialPeer: func(ctx context.Context, c Candidate) error {
-			dials.Add(1)
-			if c.Addr == "a:1" {
-				close(firstStarted)
-				<-block
-				return context.DeadlineExceeded
-			}
-			return context.DeadlineExceeded
-		},
+	d := testDiscovery(NewRoster(), 1, []Candidate{{Addr: "a:1"}, {Addr: "b:2"}}, func(ctx context.Context, c Candidate) error {
+		dials.Add(1)
+		if c.Addr == "a:1" {
+			close(firstStarted)
+			<-block
+		}
+		return context.DeadlineExceeded
 	})
-
-	ctx := t.Context()
 
 	done := make(chan struct{})
 	go func() {
-		d.tick(ctx)
+		d.tick(t.Context())
 		close(done)
 	}()
 
@@ -63,7 +69,6 @@ func TestDiscoverySemaphoreReleasedBeforeBackoff(t *testing.T) {
 		t.Fatal("first dial did not start")
 	}
 	// With concurrency 1, second waits on semaphore until first releases.
-	// Release first dial; second should run (semaphore released before backoff sleep).
 	close(block)
 
 	select {
@@ -74,7 +79,7 @@ func TestDiscoverySemaphoreReleasedBeforeBackoff(t *testing.T) {
 	if n := dials.Load(); n != 2 {
 		t.Fatalf("expected both dials, got %d", n)
 	}
-	if !d.InBackoff("a:1") || !d.InBackoff("b:2") {
+	if !d.inBackoff("a:1") || !d.inBackoff("b:2") {
 		t.Fatal("expected backoff on both")
 	}
 }
@@ -86,15 +91,9 @@ func TestDiscoverySkipsConnected(t *testing.T) {
 	roster.Install(s)
 
 	var dials atomic.Int32
-	d := newDiscovery(roster, DiscoveryConfig{
-		Concurrency: 4,
-		Candidates: func(ctx context.Context) []Candidate {
-			return []Candidate{{Addr: "127.0.0.1:9"}, {Addr: "127.0.0.1:10"}}
-		},
-		DialPeer: func(ctx context.Context, c Candidate) error {
-			dials.Add(1)
-			return nil
-		},
+	d := testDiscovery(roster, 4, []Candidate{{Addr: "127.0.0.1:9"}, {Addr: "127.0.0.1:10"}}, func(ctx context.Context, c Candidate) error {
+		dials.Add(1)
+		return nil
 	})
 	d.tick(context.Background())
 	if dials.Load() != 1 {
@@ -103,7 +102,7 @@ func TestDiscoverySkipsConnected(t *testing.T) {
 }
 
 func TestDiscoveryNeverPermanentBan(t *testing.T) {
-	d := newDiscovery(NewRoster(), DiscoveryConfig{})
+	d := testDiscovery(NewRoster(), 1, nil, nil)
 	for range 20 {
 		d.softFail("x:1")
 	}
@@ -113,10 +112,9 @@ func TestDiscoveryNeverPermanentBan(t *testing.T) {
 	ab.until = time.Now().Add(-time.Second)
 	d.backoff["x:1"] = ab
 	d.mu.Unlock()
-	if d.InBackoff("x:1") {
+	if d.inBackoff("x:1") {
 		t.Fatal("expired backoff must allow re-dial")
 	}
-	// tryBeginDial should succeed after expiry.
 	if !d.tryBeginDial("x:1") {
 		t.Fatal("expired backoff must allow tryBeginDial")
 	}
@@ -124,10 +122,7 @@ func TestDiscoveryNeverPermanentBan(t *testing.T) {
 }
 
 func TestDiscoveryKickNonBlocking(t *testing.T) {
-	d := newDiscovery(NewRoster(), DiscoveryConfig{
-		Candidates: func(ctx context.Context) []Candidate { return nil },
-		DialPeer:   func(ctx context.Context, c Candidate) error { return nil },
-	})
+	d := testDiscovery(NewRoster(), 1, nil, nil)
 	// Kick must not block even when Run is not consuming.
 	done := make(chan struct{})
 	go func() {
@@ -140,49 +135,5 @@ func TestDiscoveryKickNonBlocking(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Kick blocked")
-	}
-}
-
-func TestDiscoveryTickSingleFlight(t *testing.T) {
-	var concurrent atomic.Int32
-	var max atomic.Int32
-	block := make(chan struct{})
-	started := make(chan struct{})
-
-	d := newDiscovery(NewRoster(), DiscoveryConfig{
-		Concurrency: 4,
-		Candidates: func(ctx context.Context) []Candidate {
-			return []Candidate{{Addr: "a:1"}}
-		},
-		DialPeer: func(ctx context.Context, c Candidate) error {
-			n := concurrent.Add(1)
-			for {
-				old := max.Load()
-				if n <= old || max.CompareAndSwap(old, n) {
-					break
-				}
-			}
-			select {
-			case <-started:
-			default:
-				close(started)
-			}
-			<-block
-			concurrent.Add(-1)
-			return context.DeadlineExceeded
-		},
-	})
-
-	ctx := t.Context()
-	go d.tick(ctx)
-	<-started
-	// Concurrent tick should not start another dial while first is running.
-	go d.tick(ctx)
-	time.Sleep(50 * time.Millisecond)
-	close(block)
-	// Drain pending kick from single-flight defer.
-	time.Sleep(50 * time.Millisecond)
-	if max.Load() > 1 {
-		t.Fatalf("concurrent dials from overlapping ticks: max=%d", max.Load())
 	}
 }

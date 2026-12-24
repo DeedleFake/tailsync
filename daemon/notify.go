@@ -147,17 +147,7 @@ func (d *Daemon) scheduleNotify(ctx context.Context, hints []index.Entry) bool {
 	if ctx.Err() != nil || d.mesh == nil {
 		return false
 	}
-	snap := d.mesh.Snapshot()
-	var sessions []*peer.Session
-	for _, info := range snap {
-		if !info.Healthy {
-			continue
-		}
-		s := d.mesh.Session(info.NodeID)
-		if s != nil && s.Healthy() {
-			sessions = append(sessions, s)
-		}
-	}
+	sessions := d.mesh.Sessions()
 	if len(sessions) == 0 {
 		// Do not claim/mark keys: no peer could have been reached.
 		return false

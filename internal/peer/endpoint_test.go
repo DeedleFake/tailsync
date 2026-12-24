@@ -2,13 +2,8 @@ package peer
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
-	"math/big"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -18,55 +13,21 @@ import (
 
 func testTLS(t *testing.T) *tls.Config {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	c, err := ServerTLS()
 	if err != nil {
 		t.Fatal(err)
 	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{
-		SerialNumber: serial,
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{tlsCert},
-		NextProtos:   []string{ALPN},
-		MinVersion:   tls.VersionTLS13,
-	}
+	return c
 }
 
 func TestSharedTransportDialAndAccept(t *testing.T) {
 	serverTLS := testTLS(t)
-	clientTLS := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{ALPN},
-		MinVersion:         tls.VersionTLS13,
-	}
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep, err := NewEndpoint(serverTLS, clientTLS, nil)
+	ep, err := NewEndpoint(serverTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,14 +35,14 @@ func TestSharedTransportDialAndAccept(t *testing.T) {
 	if err := ep.AddPacketConn(pc); err != nil {
 		t.Fatal(err)
 	}
-	addr := ep.LocalAddrs()[0]
+	addr := pc.LocalAddr()
 
 	// Dial from a second shared endpoint.
 	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep2, err := NewEndpoint(serverTLS, clientTLS, nil)
+	ep2, err := NewEndpoint(serverTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,16 +108,11 @@ func TestPickBindsByFamily(t *testing.T) {
 func TestSessionDoesNotClosePacketConn(t *testing.T) {
 	// Closing a session must leave the endpoint PacketConn usable for another dial.
 	serverTLS := testTLS(t)
-	clientTLS := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{ALPN},
-		MinVersion:         tls.VersionTLS13,
-	}
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep, err := NewEndpoint(serverTLS, clientTLS, nil)
+	ep, err := NewEndpoint(serverTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,13 +120,13 @@ func TestSessionDoesNotClosePacketConn(t *testing.T) {
 	if err := ep.AddPacketConn(pc); err != nil {
 		t.Fatal(err)
 	}
-	addr := ep.LocalAddrs()[0]
+	addr := pc.LocalAddr()
 
 	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep2, err := NewEndpoint(serverTLS, clientTLS, nil)
+	ep2, err := NewEndpoint(serverTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +162,7 @@ func TestSessionDoesNotClosePacketConn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc := newStreamConn(str, conn)
+	sc := &streamConn{str: str, qconn: conn}
 	_ = sc.Close()
 	_ = conn.CloseWithError(0, "")
 
@@ -223,4 +179,109 @@ func TestSessionDoesNotClosePacketConn(t *testing.T) {
 		t.Fatalf("second dial after session close: %v", err)
 	}
 	_ = conn2.CloseWithError(0, "")
+}
+
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+	return port
+}
+
+func TestEndpointPartialBind(t *testing.T) {
+	// One bindable localhost address and one that should fail (TEST-NET-3).
+	port := freeUDPPort(t)
+	good := fmt.Sprintf("127.0.0.1:%d", port)
+	bad := fmt.Sprintf("203.0.113.1:%d", port)
+
+	ep, err := NewEndpoint(testTLS(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.Close()
+
+	pcGood, err := net.ListenPacket("udp", good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ep.AddPacketConn(pcGood); err != nil {
+		t.Fatal(err)
+	}
+	pcBad, err := net.ListenPacket("udp", bad)
+	if err == nil {
+		// Rarely bindable; still ok if Add fails or succeeds.
+		_ = ep.AddPacketConn(pcBad)
+	}
+	addrs := ep.LocalAddrs()
+	if len(addrs) < 1 {
+		t.Fatal("expected at least one bound address")
+	}
+}
+
+func TestDialTimeoutViaEndpoint(t *testing.T) {
+	// Short timeout against a documentation-only address that should not accept.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := NewEndpoint(testTLS(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.Close()
+	if err := ep.AddPacketConn(pc); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = ep.Dial(ctx, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 9})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected dial error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("dial took %v; expected fail within ~timeout", elapsed)
+	}
+	// Some platforms fail immediately (EINVAL); others time out. Both are fine
+	// as long as dial does not hang. Soft-fail classification is covered separately.
+}
+
+func TestDialClosedPortFailsQuickly(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr()
+	_ = pc.Close()
+
+	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := NewEndpoint(testTLS(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.Close()
+	if err := ep.AddPacketConn(pc2); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = ep.Dial(ctx, addr)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected dial error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("closed-port dial took %v", elapsed)
+	}
 }

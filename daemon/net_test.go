@@ -1,10 +1,7 @@
 package daemon
 
 import (
-	"context"
-	"fmt"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -21,7 +18,6 @@ import (
 	"tailscale.com/types/views"
 
 	"deedles.dev/tailsync/internal/delta"
-	"deedles.dev/tailsync/internal/peer"
 )
 
 // test user IDs for PeerStatus / WhoIs ownership fixtures
@@ -687,123 +683,6 @@ func TestMeshGateFromWhoIs(t *testing.T) {
 	})
 	if !ok || g.allows(pid) {
 		t.Fatal("mullvad dns")
-	}
-}
-
-func freeUDPPort(t *testing.T) int {
-	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := pc.LocalAddr().(*net.UDPAddr).Port
-	_ = pc.Close()
-	return port
-}
-
-func TestEndpointPartialBind(t *testing.T) {
-	// One bindable localhost address and one that should fail (TEST-NET-3).
-	port := freeUDPPort(t)
-	good := fmt.Sprintf("127.0.0.1:%d", port)
-	bad := fmt.Sprintf("203.0.113.1:%d", port)
-
-	serverTLS, err := generateQUICTLSConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep, err := peer.NewEndpoint(serverTLS, quicClientTLSConfig(), slog.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close()
-
-	pcGood, err := net.ListenPacket("udp", good)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ep.AddPacketConn(pcGood); err != nil {
-		t.Fatal(err)
-	}
-	pcBad, err := net.ListenPacket("udp", bad)
-	if err == nil {
-		// Rarely bindable; still ok if Add fails or succeeds.
-		_ = ep.AddPacketConn(pcBad)
-	}
-	addrs := ep.LocalAddrs()
-	if len(addrs) < 1 {
-		t.Fatal("expected at least one bound address")
-	}
-}
-
-func TestDialTimeoutViaEndpoint(t *testing.T) {
-	// Short timeout against a documentation-only address that should not accept.
-	serverTLS, err := generateQUICTLSConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep, err := peer.NewEndpoint(serverTLS, quicClientTLSConfig(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close()
-	if err := ep.AddPacketConn(pc); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err = ep.Dial(ctx, "192.0.2.1:9")
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected dial error")
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("dial took %v; expected fail within ~timeout", elapsed)
-	}
-	// Some platforms fail immediately (EINVAL); others time out. Both are fine
-	// as long as dial does not hang. Soft-fail classification is covered separately.
-}
-
-func TestDialClosedPortFailsQuickly(t *testing.T) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-
-	serverTLS, err := generateQUICTLSConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep, err := peer.NewEndpoint(serverTLS, quicClientTLSConfig(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close()
-	if err := ep.AddPacketConn(pc2); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err = ep.Dial(ctx, addr)
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected dial error")
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("closed-port dial took %v", elapsed)
 	}
 }
 

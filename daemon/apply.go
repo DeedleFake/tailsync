@@ -102,27 +102,20 @@ func (d *Daemon) pullPeers(ctx context.Context) {
 	if d.mesh == nil {
 		return
 	}
-	snap := d.mesh.Snapshot()
-	if len(snap) == 0 {
+	sessions := d.mesh.Sessions()
+	if len(sessions) == 0 {
 		return
 	}
-	d.log.Debug("pull peers", "count", len(snap))
+	d.log.Debug("pull peers", "count", len(sessions))
 
 	var wg sync.WaitGroup
-	for _, info := range snap {
+	for _, sess := range sessions {
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		if !info.Healthy {
-			continue
-		}
-		sess := d.mesh.Session(info.NodeID)
-		if sess == nil || !sess.Healthy() {
-			continue
-		}
 		wg.Go(func() {
 			if err := d.pullFromSession(ctx, sess); err != nil {
-				d.log.Warn("pull peer", "peer", info.NodeID, "addr", info.Addr, "err", err)
+				d.log.Warn("pull peer", "peer", sess.NodeID(), "addr", sess.Addr(), "err", err)
 			}
 		})
 	}

@@ -2,8 +2,8 @@ package peer
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -33,11 +33,7 @@ func TestIsSoftStreamErr(t *testing.T) {
 }
 
 func TestOpenStreamOnClosedSession(t *testing.T) {
-	s := newSession(SessionConfig{
-		NodeID:  "b",
-		LocalID: "a",
-		Dialer:  true,
-	})
+	s := newSession("b", "a", "", true, nil, slog.Default(), nil)
 	s.closed.Store(true)
 	_, err := s.OpenStream(context.Background())
 	if err == nil {
@@ -113,11 +109,7 @@ func TestOpenStreamHardErrorInvalidates(t *testing.T) {
 }
 
 func TestInvalidateMarksUnhealthyAndCloses(t *testing.T) {
-	s := newSession(SessionConfig{
-		NodeID:  "b",
-		LocalID: "a",
-		Dialer:  true,
-	})
+	s := newSession("b", "a", "", true, nil, slog.Default(), nil)
 	if !s.Healthy() {
 		t.Fatal("want healthy")
 	}
@@ -135,11 +127,7 @@ func TestInvalidateMarksUnhealthyAndCloses(t *testing.T) {
 // TestSpawnStreamHandlerAfterCloseDoesNotAdd ensures Close's Wait cannot race
 // an Add from a late Accept: closed under mu blocks registration.
 func TestSpawnStreamHandlerAfterCloseDoesNotAdd(t *testing.T) {
-	s := newSession(SessionConfig{
-		NodeID:  "b",
-		LocalID: "a",
-		Dialer:  false,
-	})
+	s := newSession("b", "a", "", false, nil, slog.Default(), nil)
 	s.Close()
 	if !s.Closed() {
 		t.Fatal("want closed")
@@ -176,30 +164,25 @@ func TestSpawnStreamHandlerAfterCloseDoesNotAdd(t *testing.T) {
 func liveQUICSession(t *testing.T) (client, server *Session, cleanup func()) {
 	t.Helper()
 	serverTLS := testTLS(t)
-	clientTLS := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{ALPN},
-		MinVersion:         tls.VersionTLS13,
-	}
 
 	pcSrv, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	epSrv, err := NewEndpoint(serverTLS, clientTLS, nil)
+	epSrv, err := NewEndpoint(serverTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := epSrv.AddPacketConn(pcSrv); err != nil {
 		t.Fatal(err)
 	}
-	addr := epSrv.LocalAddrs()[0]
+	addr := pcSrv.LocalAddr()
 
 	pcCli, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	epCli, err := NewEndpoint(serverTLS, clientTLS, nil)
+	epCli, err := NewEndpoint(serverTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,19 +227,8 @@ func liveQUICSession(t *testing.T) (client, server *Session, cleanup func()) {
 		t.Fatal("accept timeout")
 	}
 
-	client = newSession(SessionConfig{
-		NodeID:  "server",
-		LocalID: "client",
-		Addr:    addr,
-		Dialer:  true,
-		Conn:    qcli,
-	})
-	server = newSession(SessionConfig{
-		NodeID:  "client",
-		LocalID: "server",
-		Dialer:  false,
-		Conn:    qsrv,
-	})
+	client = newSession("server", "client", addr.String(), true, qcli, slog.Default(), nil)
+	server = newSession("client", "server", "", false, qsrv, slog.Default(), nil)
 	cleanup = func() {
 		client.Close()
 		server.Close()

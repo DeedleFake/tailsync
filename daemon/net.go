@@ -165,7 +165,6 @@ func (d *Daemon) newMesh() (*peer.Manager, error) {
 		NodeID:               d.nodeID,
 		Port:                 d.cfg.Port,
 		ServerTLS:            d.quicTLS,
-		ClientTLS:            quicClientTLSConfig(),
 		Logger:               d.log,
 		DiscoveryConcurrency: d.cfg.DiscoveryConcurrency,
 		DialTimeout:          d.cfg.DialTimeout,
