@@ -1,0 +1,3 @@
+# RULE	summary
+NoLostLocalEdit	a user edit made between the diskUnsynced stat and WriteFile rename (commitContent) or Remove (deleteLive) is overwritten or deleted
+ScanSeesEveryEdit	a user edit made between WriteFile and the diskMeta stat (commitContent) is recorded with the remote hash, so Scan reuses the hash and never syncs the edit

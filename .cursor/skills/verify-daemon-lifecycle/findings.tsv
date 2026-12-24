@@ -1,0 +1,3 @@
+# RULE	summary
+NoMeshUseAfterClose	the pull goroutine can wake on needPull after ctx is cancelled and read d.mesh in pullPeers while Run's deferred closeMesh writes d.mesh = nil (data race)
+NoNilMeshDeref	pullPeers checks d.mesh != nil, closeMesh then sets d.mesh = nil, and d.mesh.Sessions() runs on a nil *Manager (panic at shutdown)

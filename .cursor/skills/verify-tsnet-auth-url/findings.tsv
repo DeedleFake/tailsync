@@ -1,0 +1,3 @@
+# RULE	summary
+AtMostOncePerURL	the bus goroutine and the poll loop observe URLs in no fixed order; an older URL sets t.lastURL back, so a URL that OnAuthURL already got is emitted again
+NoRepeatInARow	same cause: the poll emits the current URL, a lagging bus notify sets t.lastURL to an older URL, and the next poll emits the current URL again right after (the older URL emit can come later still)

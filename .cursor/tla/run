@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# Model-check one verify-* skill with TLC.
+#
+#   .cursor/tla/run <skill-dir> [RULE...]
+#
+# <skill-dir> holds:
+#   model/<Spec>.tla, model/<Spec>.cfg  the model; the cfg lists its rules under INVARIANTS and PROPERTIES
+#   guards.tsv                          NAME<TAB>repo-relative file<TAB>PCRE (matched with grep -Pz)
+#   findings.tsv                        optional; RULE<TAB>summary for rules the current code breaks
+#
+# Each guard becomes a TLC constant: TRUE when its pattern is found in the Go
+# source, FALSE when it is not. TLC also checks for deadlock unless the cfg
+# says CHECK_DEADLOCK FALSE; a deadlock is reported as rule DEADLOCK.
+#
+# Exit 0: every rule holds, or breaks only as recorded in findings.tsv.
+# Exit 1: a new violation, or a recorded finding no longer reproduces.
+# Exit 2: tool, guard, or model error.
+set -euo pipefail
+
+TLA_VERSION=1.7.4
+TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
+
+die() { echo "tla: $*" >&2; exit 2; }
+
+[[ $# -ge 1 ]] || die "usage: $0 <skill-dir> [RULE...]"
+root=$(git rev-parse --show-toplevel)
+skill=$(cd "$1" && pwd)
+shift
+only=("$@")
+
+command -v java >/dev/null || die "java not found; install a JDK 11 or later"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/tailsync-tla"
+jar="$cache/tla2tools-${TLA_VERSION}.jar"
+if [[ ! -f $jar ]] || ! echo "$TLA_SHA256  $jar" | sha256sum -c --status; then
+	mkdir -p "$cache"
+	curl -fsSL -o "$jar.part" "$TLA_URL" || die "download $TLA_URL failed"
+	echo "$TLA_SHA256  $jar.part" | sha256sum -c --status || die "checksum mismatch for $TLA_URL"
+	mv "$jar.part" "$jar"
+fi
+
+shopt -s nullglob
+specs=("$skill"/model/*.tla)
+[[ ${#specs[@]} -eq 1 ]] || die "want exactly one .tla in $skill/model"
+spec=$(basename "${specs[0]}" .tla)
+cfg="$skill/model/$spec.cfg"
+[[ -f $cfg ]] || die "missing $cfg"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/tailsync-tla-$(basename "$skill").XXXXXX")
+cp "$skill"/model/*.tla "$work/"
+
+echo "== guards (Go source -> model constants)"
+consts=""
+if [[ -f $skill/guards.tsv ]]; then
+	while IFS=$'\t' read -r name file re; do
+		[[ -z $name || $name == \#* ]] && continue
+		[[ -f $root/$file ]] || die "guard $name: missing $file"
+		if grep -Pzq -- "$re" "$root/$file"; then
+			val=TRUE
+		else
+			val=FALSE
+		fi
+		printf '   %-28s %-5s %s\n' "$name" "$val" "$file"
+		consts+="    $name = $val"$'\n'
+	done <"$skill/guards.tsv"
+fi
+guardblock=""
+[[ -n $consts ]] && guardblock=$'CONSTANTS\n'"$consts"
+
+# Split the cfg into its rule lists and everything else.
+keywords='CONSTANT|CONSTANTS|INIT|NEXT|SPECIFICATION|INVARIANT|INVARIANTS|PROPERTY|PROPERTIES|CONSTRAINT|CONSTRAINTS|ACTION_CONSTRAINT|SYMMETRY|VIEW|CHECK_DEADLOCK'
+section() {
+	awk -v want="$1" -v kw="^($keywords)\$" '
+		$1 ~ kw { cur=$1; if (NF > 1 && (cur ~ want)) { for (i=2; i<=NF; i++) print $i }; next }
+		cur ~ want && NF == 1 { print $1 }
+	' "$cfg"
+}
+mapfile -t invariants < <(section '^INVARIANTS?$')
+mapfile -t properties < <(section '^PROPERT(Y|IES)$')
+base=$(awk -v kw="^($keywords)\$" '
+	$1 ~ kw { skip = ($1 ~ /^(INVARIANTS?|PROPERTY|PROPERTIES)$/) }
+	!skip { print }
+' "$cfg")
+check_deadlock=1
+grep -Eq '^[[:space:]]*CHECK_DEADLOCK[[:space:]]+FALSE' "$cfg" && check_deadlock=0
+
+write_cfg() { # file, kind (INVARIANTS|PROPERTIES|-), names...
+	local file=$1 kind=$2
+	shift 2
+	{
+		echo "$base"
+		echo "$guardblock"
+		if [[ $kind != - && $# -gt 0 ]]; then
+			echo "$kind"
+			printf '    %s\n' "$@"
+		fi
+	} >"$file"
+}
+{
+	echo "$base"
+	echo "$guardblock"
+	[[ ${#invariants[@]} -gt 0 ]] && { echo "INVARIANTS"; printf '    %s\n' "${invariants[@]}"; }
+	[[ ${#properties[@]} -gt 0 ]] && { echo "PROPERTIES"; printf '    %s\n' "${properties[@]}"; }
+} >"$work/$spec.cfg"
+
+declare -A known=()
+if [[ -f $skill/findings.tsv ]]; then
+	while IFS=$'\t' read -r rule summary; do
+		[[ -z $rule || $rule == \#* ]] && continue
+		known[$rule]=$summary
+	done <"$skill/findings.tsv"
+fi
+
+want_inv=("${invariants[@]}")
+want_prop=("${properties[@]}")
+want_deadlock=$check_deadlock
+if [[ ${#only[@]} -gt 0 ]]; then
+	want_inv=() want_prop=() want_deadlock=0
+	for r in "${only[@]}"; do
+		if [[ $r == DEADLOCK ]]; then
+			want_deadlock=1
+		elif printf '%s\n' "${invariants[@]}" | grep -qx -- "$r"; then
+			want_inv+=("$r")
+		elif printf '%s\n' "${properties[@]}" | grep -qx -- "$r"; then
+			want_prop+=("$r")
+		else
+			die "unknown rule $r (not in $cfg)"
+		fi
+	done
+fi
+
+status=0
+declare -a summary=()
+pass=0
+
+tlc() { # cfg file, out file, extra args...
+	local pcfg=$1 out=$2
+	shift 2
+	set +e
+	(cd "$work" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC "$@" \
+		-workers "${TLA_WORKERS:-auto}" -cleanup -metadir "$work/states-$pass" \
+		-config "$pcfg" "$spec.tla") >"$out" 2>&1
+	ec=$?
+	set -e
+	states=$(grep -Eo '[0-9,]+ distinct states found' "$out" | tail -1 | cut -d' ' -f1 || true)
+}
+
+record_pass() {
+	local r
+	for r in "$@"; do
+		if [[ -n ${known[$r]:-} ]]; then
+			summary+=("STALE    $r: recorded finding no longer reproduces; update findings.tsv and SKILL.md")
+			status=1
+		else
+			summary+=("PASS     $r ($states distinct states)")
+		fi
+	done
+}
+
+record_break() { # rule, out file
+	local r=$1 out=$2
+	echo
+	echo "== $r violated (TLC exit $ec); trace from $out"
+	sed -n '/^Error: /,/states generated/p' "$out" | grep -v '^Starting\|^Progress\|^Finished\|^Checking' | head -400
+	if [[ -n ${known[$r]:-} ]]; then
+		summary+=("FINDING  $r: ${known[$r]}")
+	else
+		summary+=("VIOLATED $r (new)")
+		status=1
+	fi
+}
+
+record_error() { # out file, rules...
+	local out=$1
+	shift
+	echo
+	echo "== TLC error (exit $ec); output in $out"
+	tail -30 "$out"
+	local r
+	for r in "$@"; do summary+=("ERROR    $r (TLC exit $ec)"); done
+	status=2
+}
+
+# Invariants and deadlock: one pass checks all that remain. TLC stops at the
+# first broken rule, so record it, drop it, and run again.
+todo=("${want_inv[@]}")
+((want_deadlock)) && todo+=(DEADLOCK)
+while [[ ${#todo[@]} -gt 0 ]]; do
+	pass=$((pass + 1))
+	invs=() deadlock=0
+	for r in "${todo[@]}"; do
+		if [[ $r == DEADLOCK ]]; then deadlock=1; else invs+=("$r"); fi
+	done
+	write_cfg "$work/pass$pass.cfg" INVARIANTS "${invs[@]}"
+	args=()
+	((deadlock)) || args=(-deadlock)
+	tlc "$work/pass$pass.cfg" "$work/pass$pass.out" "${args[@]}"
+	case $ec in
+	0)
+		record_pass "${todo[@]}"
+		todo=()
+		;;
+	11 | 12)
+		if [[ $ec -eq 11 ]]; then
+			broken=DEADLOCK
+		else
+			broken=$(grep -Eo '^Error: Invariant [A-Za-z0-9_]+ is violated' "$work/pass$pass.out" | head -1 | awk '{print $3}')
+		fi
+		[[ -n $broken ]] || die "TLC exit $ec but no rule named in $work/pass$pass.out"
+		record_break "$broken" "$work/pass$pass.out"
+		rest=()
+		for r in "${todo[@]}"; do [[ $r == "$broken" ]] || rest+=("$r"); done
+		todo=("${rest[@]}")
+		;;
+	*)
+		record_error "$work/pass$pass.out" "${todo[@]}"
+		todo=()
+		;;
+	esac
+done
+
+# Temporal properties: one pass each, since TLC does not name the one that broke.
+for prop in "${want_prop[@]}"; do
+	pass=$((pass + 1))
+	write_cfg "$work/pass$pass.cfg" PROPERTIES "$prop"
+	tlc "$work/pass$pass.cfg" "$work/pass$pass.out" -deadlock
+	case $ec in
+	0) record_pass "$prop" ;;
+	13) record_break "$prop" "$work/pass$pass.out" ;;
+	*) record_error "$work/pass$pass.out" "$prop" ;;
+	esac
+done
+
+echo
+echo "== coverage"
+skillmd="$skill/SKILL.md"
+sync=""
+[[ -f $skillmd ]] && sync=$(grep -Eo 'Sync commit: `[0-9a-f]{7,40}`' "$skillmd" | grep -Eo '[0-9a-f]{7,40}' | head -1 || true)
+mapfile -t covered < <([[ -f $skillmd ]] && awk '/^## Coverage/{c=1; next} /^## /{c=0} c' "$skillmd" | grep -Eo '^- `[^`]+\.go`' | grep -Eo '`[^`]+`' | tr -d '`' | sort -u)
+if [[ -z $sync ]]; then
+	echo "   WARN no 'Sync commit:' line in $skillmd"
+elif ! git -C "$root" cat-file -e "$sync^{commit}" 2>/dev/null; then
+	echo "   WARN sync commit $sync is not in this clone; compare the covered files by hand"
+else
+	changed=$(git -C "$root" diff --name-only "$sync" -- "${covered[@]}" || true)
+	if [[ -n $changed ]]; then
+		echo "   WARN covered files changed since sync commit $sync:"
+		printf '        %s\n' $changed
+		echo "        Re-read them against the model before you trust this result."
+	else
+		echo "   covered files unchanged since sync commit $sync"
+	fi
+fi
+
+echo
+echo "== result"
+printf '   %s\n' "${summary[@]}"
+echo
+echo "   model for /statechart: $work/$spec.tla with config $work/$spec.cfg"
+echo "   TLC output and per-pass configs: $work"
+exit $status

@@ -1,0 +1,4 @@
+# NAME	file	PCRE matched against the whole file (grep -Pz)
+G_AddChecksClosed	internal/peer/endpoint.go	func \(e \*Endpoint\) AddPacketConn\(pc net\.PacketConn\) error \{\s*e\.mu\.Lock\(\)\s*defer e\.mu\.Unlock\(\)\s*if e\.closed \{\s*_ = pc\.Close\(\)\s*return net\.ErrClosed\s*\}
+G_SenderClosesOnCancel	internal/peer/endpoint.go	case e\.acceptCh <- acceptResult\{conn: conn\}:\s*case <-e\.ctx\.Done\(\):\s*_ = conn\.CloseWithError\(0, "shutdown"\)
+G_AcceptRechecksCtx	internal/peer/endpoint.go	if e\.ctx\.Err\(\) != nil \{\s*_ = r\.conn\.CloseWithError\(0, "shutdown"\)\s*return nil, net\.ErrClosed\s*\}
